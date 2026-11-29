@@ -678,6 +678,7 @@ def verify_live(p, shot_dir: Path) -> None:
     V8      连续丢 5 块 → 熔断（B5）
     V9      离开页面 → 后端实时流被关闭（B9）
     V10     端点检测命中 → 服务端计数 + 前端收到 ``endpoint`` 帧（B6）
+    V11     麦克风 ⇒ 点「清空」⇒ 原文 / 译文都清掉（2026-11-28 用户报）
     ======  ==========================================================
 
     ⚠️ **为什么 B3 拆成 V6a/V6b/V6c 三条**
@@ -827,14 +828,24 @@ def verify_live(p, shot_dir: Path) -> None:
                   "改用 https:// 或 http://127.0.0.1 跑可覆盖。")
             return
 
-        # 实时区块要可见（flag 开着）
-        live_visible = page.evaluate(
+        # 「实时识别」区里**麦克风那一行**要可见（flag 开着）
+        # ⚠️ **2026-11-28 重排**：这一区现在叫 ``#asr-rec-block``，里面
+        #    有**两行**（按来源互斥）⇒ 浏览器麦来源下可见的是
+        #    ``#asr-rec-mic``；文件 / 视频来源下是 ``#asr-rec-run``。
+        rec_state = page.evaluate(
             """() => {
-                const el = document.getElementById('asr-live-block');
-                return !!el && !el.classList.contains('hidden');
+                const mic = document.getElementById('asr-rec-mic');
+                const run = document.getElementById('asr-rec-run');
+                return {
+                    mic: !!mic && !mic.classList.contains('hidden'),
+                    run: !!run && !run.classList.contains('hidden'),
+                };
             }""")
-        check("V5 实时区块在页面上可见", live_visible is True,
-              f"visible={live_visible}")
+        check("V5 「实时识别」区的麦克风那一行可见", rec_state["mic"] is True,
+              f"state={rec_state}")
+        check("V5 文件 / 视频的「开始识别 / 停止」那一行**此刻是藏着的**"
+              "（两行按来源互斥）", rec_state["run"] is False,
+              f"state={rec_state}")
 
         # 点「开始实时识别」。
         # fetch 补丁已经在页面加载时打好了（add_init_script）：它记下
@@ -1053,6 +1064,134 @@ def verify_live(p, shot_dir: Path) -> None:
         check("V5c 浏览器文本与参考文本基本一致（相似度 ≥ 0.75）",
               sim >= 0.75, f"sim={sim:.3f}")
 
+        # ---------------- V11: 「清空」在麦克风来源下要**真清干净** ----------
+        print("\n--- V11: 麦克风 ⇒ 点「清空」⇒ 原文 / 译文都清掉 ---")
+        # ⚠️ **2026-11-28 用户报**：「浏览器麦克风 ⇒『实时结果』有输出 ⇒
+        #    点『清空』⇒ **实时翻译的结果没清掉**」（而且**原文**也立刻又
+        #    长回来了）。
+        #
+        # ⇒ 根因：「清空」只清了**本地的显示状态**，**没停实时会话** ⇒
+        #   * 麦克风的句子住在 ``this._live.segments``（**不是**
+        #     ``this.rounds``）⇒ 根本没被清 ⇒ ``_sentPaint()`` 下一帧就
+        #     把**原文**画回来；
+        #   * 服务端继续识别、**继续把句子送去翻译** ⇒ **译文又回来**。
+        #
+        # ⇒ 修法：「清空」= **什么都清掉** ⇒ 实时会话也停（前端
+        #   ``_liveAbort`` + 服务端 ``POST /reset`` 里的 ``stop_all()``），
+        #   且本地的 ``_live.*`` 也清。
+        #
+        # ⚠️ **前置条件：麦克风得真的在跑** —— 跑到这儿时前面的用例可能
+        #    把它停了 ⇒ 不重新开一轮的话，这条用例测的是「没在跑时点清空」
+        #    ⇒ 抓不到那个 bug（实测：第一次写这版时 ``active`` 已经是
+        #    False ⇒ 测了个寂寞）。
+        _live_on = page.evaluate(
+            "() => !!(window.Qwen3Asr && window.Qwen3Asr._live"
+            " && window.Qwen3Asr._live.active)")
+        if not _live_on:
+            print("  麦克风没在跑 ⇒ 先重新开一轮")
+            page.click("#asr-mic-btn")
+            page.wait_for_timeout(2000)
+            # ⚠️ **要等「切出一句」**（``_live.segments`` 里有东西）——
+            #    只等「已确认文本」（``#asr-rt-committed``）**不够**：
+            #    那是**当前这句还没说完**的部分 ⇒ 句子流（``.asr-sent`` 行）
+            #    还没生成 ⇒ 前置条件不成立（实测：第一次写这版等的就是
+            #    committed ⇒ 句子还没切出来 ⇒ 那条断言假失败）。
+            #    端点检测要等**一句说完 + 静音门限** ⇒ 假麦克风的 18 s 音频
+            #    大概要 20 s ⇒ 给足 90 s。
+            _deadline = time.time() + 90
+            while time.time() < _deadline:
+                _seg = page.evaluate(
+                    "() => (window.Qwen3Asr && window.Qwen3Asr._live"
+                    " && window.Qwen3Asr._live.segments)"
+                    " ? window.Qwen3Asr._live.segments.length : 0")
+                if _seg >= 1:
+                    break
+                page.wait_for_timeout(1000)
+            page.wait_for_timeout(1500)
+
+        clear_state = page.evaluate(
+            """() => {
+                const A = window.Qwen3Asr;
+                const box = document.getElementById('asr-rt-sentences');
+                const rows = box ? Array.from(box.querySelectorAll('.asr-sent')) : [];
+                return {
+                    rows: rows.length,
+                    dst: rows.map(r =>
+                        (r.querySelector('.asr-sent-dst') || {}).textContent || ''),
+                    rt: (document.getElementById('asr-rt-committed') || {})
+                        .textContent || '',
+                    trItems: (A && A._tr && A._tr.items) ? A._tr.items.length : 0,
+                    segments: (A && A._live && A._live.segments)
+                        ? A._live.segments.length : 0,
+                    active: (A && A._live) ? !!A._live.active : null,
+                };
+            }""")
+        print(f"  清空前：{clear_state}")
+        check("V11 清空前**麦克风在跑**（否则这条用例测不出问题）",
+              clear_state["active"] is True, f"{clear_state}")
+        check("V11 清空前有句子（否则这条用例测不出问题）",
+              clear_state["rows"] >= 1, f"{clear_state}")
+
+        page.click("#asr-reset-btn")
+        page.wait_for_timeout(2500)
+        after_clear = page.evaluate(
+            """() => {
+                const A = window.Qwen3Asr;
+                const box = document.getElementById('asr-rt-sentences');
+                const rows = box ? Array.from(box.querySelectorAll('.asr-sent')) : [];
+                return {
+                    rows: rows.length,
+                    dst: rows.map(r =>
+                        (r.querySelector('.asr-sent-dst') || {}).textContent || ''),
+                    rt: (document.getElementById('asr-rt-committed') || {})
+                        .textContent || '',
+                    trItems: (A && A._tr && A._tr.items) ? A._tr.items.length : 0,
+                    segments: (A && A._live && A._live.segments)
+                        ? A._live.segments.length : 0,
+                    active: (A && A._live) ? !!A._live.active : null,
+                    hint: (document.getElementById('asr-hint') || {}).textContent || '',
+                    trStatus: (document.getElementById('asr-tr-status') || {})
+                        .textContent || '',
+                };
+            }""")
+        print(f"  清空后：{after_clear}")
+        check("V11 清空后**句子流空了**（原文不许长回来）",
+              after_clear["rows"] == 0, f"{after_clear}")
+        check("V11 清空后**译文没了**",
+              not any(after_clear["dst"]) and after_clear["trItems"] == 0,
+              f"{after_clear}")
+        check("V11 清空后镜像 span 空了",
+              not after_clear["rt"].strip(), f"{after_clear}")
+        check("V11 麦克风的实时句子（``_live.segments``）也清了",
+              after_clear["segments"] == 0, f"{after_clear}")
+        check("V11 **实时会话真的停了**（不停 ⇒ 服务端会继续送译文）",
+              after_clear["active"] is False, f"{after_clear}")
+        check("V11 提示行 = 「已清空」",
+              after_clear["hint"].strip() == "已清空", f"{after_clear}")
+        check("V11 翻译状态行不再挂着「已译 N 句」",
+              "已译" not in after_clear["trStatus"], f"{after_clear}")
+
+        # 等一会儿（服务端可能还有在途的译文帧 / 端点帧）⇒ 不许又长回来
+        page.wait_for_timeout(10000)
+        later = page.evaluate(
+            """() => {
+                const A = window.Qwen3Asr;
+                const box = document.getElementById('asr-rt-sentences');
+                const rows = box ? Array.from(box.querySelectorAll('.asr-sent')) : [];
+                return {
+                    rows: rows.length,
+                    trItems: (A && A._tr && A._tr.items) ? A._tr.items.length : 0,
+                    segments: (A && A._live && A._live.segments)
+                        ? A._live.segments.length : 0,
+                    active: (A && A._live) ? !!A._live.active : null,
+                };
+            }""")
+        print(f"  10 s 后：{later}")
+        check("V11 等 10 s 之后**结果没有又长回来**",
+              later["rows"] == 0 and later["trItems"] == 0
+              and later["segments"] == 0 and later["active"] is False,
+              f"{later}")
+
         # ---------------- V9: 离开页面 → 后端实时流被关闭 ----------------
         print("\n--- V9: 离开页面 → 后端实时流被关闭 ---")
         page2 = browser.new_page(viewport={"width": 1440, "height": 960})
@@ -1139,30 +1278,22 @@ def verify_live(p, shot_dir: Path) -> None:
 #: UI 上还写着「最长处理 60 秒」。现在走增量会话，**不截断**。
 LONG_WAV = "/tmp/asr_ref/asr_long_90s.wav"
 
-#: 板载 stop 的**死锁**回归阈值。
-#:
-#: 旧实现把「等 agent 退出」的同步等待直接写在 ``async def`` 端点里 →
-#: **堵死事件循环** → agent 的 ``/live/finish`` 排在后面处理不了 →
-#: agent 被 SIGKILL（退出码 -9）、``/live/finish`` 丢、live 会话残留。
-#: 症状：stop 端点耗时 = grace 秒数（5 s），且这 5 s 内服务**一条请求
-#: 都不回**。所以判据是「stop 必须远快于 grace」。
-BOARD_STOP_MAX_SEC = 5.0
-
 
 def verify_sources(page, shot_dir: Path) -> None:
     """四种输入源的 UI 回归 + 「不再 60 s 截断」的后端回归。
 
-    覆盖本轮扩展的四个来源：
+    覆盖本轮扩展的来源（⚠️ **2026-11-28 起是三个** —— 「板载麦克风」那个
+    来源已去掉）：
 
     ======  ====================================================
-    U1      四个来源页签齐全（文件 / 视频 / 板载麦 / 浏览器麦）
+    U1      三个来源页签齐全（文件 / 视频 / 浏览器麦）
     U2      切到视频 → ``accept`` 换成视频类型；切回文件 → 音频
-    U3      四个面板**互斥**（切到谁就只显示谁）
-    U4      板载面板把设备列出来了（``/live/board/devices`` 通了）
+    U3      面板**互斥**（切到谁就只显示谁）
+    U4      「板载麦克风」那个来源**已经整个去掉**（页签 / 面板 / 控件）
     U5      页面**不再**出现「60 秒 / 最长处理」字样
     U6      ``/transcribe`` 的响应里没有 ``truncated`` 字段了
     U7      **> 60 s 的音频不被截断**（``audio_sec`` 真的 > 60）
-    U8      板载 stop **不堵死事件循环**（远快于 grace、优雅退出）
+    U8      「板载麦」那组端点**已删除**（404）
     ======  ====================================================
     """
     print("\n=== 四种输入源（文件 / 视频 / 板载麦 / 浏览器麦）===")
@@ -1191,10 +1322,14 @@ def verify_sources(page, shot_dir: Path) -> None:
     print("  页签: " + " | ".join(
         "{}({}){}".format(t["text"], t["src"], "*" if t["on"] else "")
         for t in tabs))
-    check("U1 有四个来源页签", len(tabs) == 4, f"tabs={tabs}")
-    check("U1 页签覆盖 文件/视频/板载麦/浏览器麦",
-          {t["src"] for t in tabs} == {"file", "video", "board", "browser"},
+    # ⚠️ **2026-11-28 用户要求去掉「板载麦克风」那个来源** ⇒ 页签从
+    #    **四个**变成**三个**（文件 / 视频 / 浏览器麦）。
+    check("U1 有三个来源页签", len(tabs) == 3, f"tabs={tabs}")
+    check("U1 页签覆盖 文件/视频/浏览器麦",
+          {t["src"] for t in tabs} == {"file", "video", "browser"},
           f"tabs={tabs}")
+    check("U1 **没有**「板载麦」页签",
+          "board" not in {t["src"] for t in tabs}, f"tabs={tabs}")
     check("U1 默认选中「音频文件」",
           any(t["src"] == "file" and t["on"] for t in tabs), f"tabs={tabs}")
 
@@ -1207,19 +1342,20 @@ def verify_sources(page, shot_dir: Path) -> None:
                     return e ? !e.classList.contains('hidden') : null;
                 };
                 const fi = document.getElementById('asr-file');
-                const sel = document.getElementById('asr-board-device');
                 const hint = document.getElementById('asr-source-hint');
-                const liveBlock = document.getElementById('asr-live-block');
                 return {
-                    file: vis('asr-panel-file'), board: vis('asr-panel-board'),
-                    browser: vis('asr-panel-browser'),
-                    liveBlock: liveBlock
-                        ? !liveBlock.classList.contains('hidden') : null,
+                    file: vis('asr-panel-file'),
+                    // ⚠️ **2026-11-28 重排**：浏览器麦的采集控件不再住在
+                    //    「输入来源」区里的独立面板（``#asr-panel-browser``
+                    //    整个删掉了）⇒ 它搬到了**「实时识别」区**的
+                    //    ``#asr-rec-mic`` 那一行 ⇒ 这里看它显隐。
+                    browser: vis('asr-rec-mic'),
+                    // 「实时识别」区**本身**永远可见（里面两行按来源互斥）。
+                    recBlock: vis('asr-rec-block'),
+                    // 文件 / 视频来源下显示的「开始识别 / 停止」那一行。
+                    runRow: vis('asr-rec-run'),
                     accept: fi ? fi.getAttribute('accept') : null,
                     hint: hint ? hint.textContent.trim() : '',
-                    devices: sel ? [...sel.options].map(o => o.value) : [],
-                    boardStart: !!document.getElementById('asr-board-start'),
-                    boardStop: !!document.getElementById('asr-board-stop'),
                     micBtn: !!document.getElementById('asr-mic-btn'),
                     micStop: !!document.getElementById('asr-mic-stop-btn'),
                     meter: !!document.getElementById('asr-meter-fill'),
@@ -1237,39 +1373,51 @@ def verify_sources(page, shot_dir: Path) -> None:
           v.get("file") is True, f"state={v}")
     check("U2 切到视频后提示语说的是「视频」",
           "视频" in (v.get("hint") or ""), f"hint={v.get('hint')!r}")
+    # ⚠️ **2026-11-28 重排**：「实时识别」区里，文件 / 视频来源显示的是
+    #    「开始识别 / 停止」那一行 ⇒ 切到视频后它应当**可见**。
+    check("U2 切到视频后「实时识别」区显示的是「开始识别 / 停止」那一行",
+          v.get("runRow") is True and v.get("browser") is False,
+          f"state={v}")
 
     # ---------------- U3 切到「浏览器麦克风」 ----------------
     page.click('#asr-source-tabs .asr-source-tab[data-source=browser]')
     page.wait_for_timeout(500)
     b = _panel_state()
-    check("U3 切到浏览器麦后只显示浏览器面板",
-          b.get("browser") is True and b.get("file") is False
-          and b.get("board") is False, f"state={b}")
-    check("U3 浏览器面板有开始/中止按钮和电平表",
+    check("U3 切到浏览器麦后显示麦克风采集控件、隐藏文件控件",
+          b.get("browser") is True and b.get("file") is False,
+          f"state={b}")
+    check("U3 麦克风控件有开始/中止按钮和电平表",
           b.get("micBtn") and b.get("micStop") and b.get("meter"),
           f"state={b}")
+    # ⚠️ **2026-11-28 重排**：两行**互斥** ⇒ 浏览器麦来源下
+    #    「开始识别 / 停止」那一行必须藏起来（它对麦克风没有意义）。
+    check("U3 切到浏览器麦后「开始识别 / 停止」那一行**藏起来**（两行互斥）",
+          b.get("runRow") is False, f"state={b}")
+    check("U3「实时识别」区**本身**一直可见（不整块隐藏）",
+          b.get("recBlock") is True, f"state={b}")
 
-    # ---------------- U4 切到「板载麦克风」 ----------------
-    page.click('#asr-source-tabs .asr-source-tab[data-source=board]')
-    # 设备列表是异步拉的 → 等下拉里有选项
-    try:
-        page.wait_for_function(
-            """() => {
-                const sel = document.getElementById('asr-board-device');
-                return !!sel && sel.options.length > 0;
-            }""", timeout=10000)
-    except Exception:  # noqa: BLE001 — 下面用断言报告
-        pass
-    bd = _panel_state()
-    print("  板载设备: " + ", ".join(bd.get("devices") or []))
-    check("U4 切到板载麦后只显示板载面板",
-          bd.get("board") is True and bd.get("file") is False
-          and bd.get("browser") is False, f"state={bd}")
-    check("U4 板载面板有开始/停止按钮",
-          bd.get("boardStart") and bd.get("boardStop"), f"state={bd}")
-    check("U4 板载面板列出了采集设备", len(bd.get("devices") or []) > 0,
-          f"devices={bd.get('devices')}")
-    page.screenshot(path=str(shot_dir / "7_sources_board.png"))
+    # ---------------- U4 「板载麦克风」这个来源**已经去掉** ----------------
+    # ⚠️ **2026-11-28 用户要求** ⇒ 原来这里是「切到板载麦 ⇒ 面板/设备/
+    #    开始停止按钮都在」，现在改成断言「**它整个没了**」。
+    #
+    # ⇒ 页面上的来源从**四个**变成**三个**（文件 / 视频 / 浏览器麦）。
+    tabs_now = page.evaluate(
+        """() => Array.from(
+              document.querySelectorAll('#asr-source-tabs .asr-source-tab'))
+              .map(e => e.getAttribute('data-source'))""")
+    check("U4 **没有**「板载麦克风」页签了",
+          "board" not in tabs_now, f"tabs={tabs_now}")
+    check("U4 来源页签只剩三个（文件 / 视频 / 浏览器麦）",
+          len(tabs_now) == 3 and set(tabs_now) == {"file", "video", "browser"},
+          f"tabs={tabs_now}")
+    check("U4 **没有**板载面板（#asr-panel-board）",
+          page.locator("#asr-panel-board").count() == 0, "板载面板还在")
+    check("U4 **没有**板载控件（采集设备下拉 / 开始 / 停止）",
+          page.locator("#asr-board-device").count() == 0
+          and page.locator("#asr-board-start").count() == 0
+          and page.locator("#asr-board-stop").count() == 0,
+          "板载控件还在")
+    page.screenshot(path=str(shot_dir / "7_sources.png"))
 
     # ---------------- U5 页面不再说「60 秒」 ----------------
     txt = page.evaluate(
@@ -1309,37 +1457,21 @@ def verify_sources(page, shot_dir: Path) -> None:
         check("U7 长音频识别出了文本", bool((last.get("text") or "").strip()),
               f"text_len={len(last.get('text') or '')}")
 
-    # ---------------- U8 板载 stop 不堵死事件循环 ----------------
-    # 这条是**回归护栏**：旧实现把同步等待写在 async 端点里 → 事件循环
-    # 被堵 5 s → agent 的 /live/finish 处理不了 → SIGKILL（-9）+ 会话残留。
-    set_live_flag(True)
+    # ---------------- U8 「板载麦」那个来源**已经整个去掉** ----------------
+    # ⚠️ **2026-11-28 用户要求** ⇒ 原来这里是「板载 stop 不堵死事件循环」
+    #    （那条回归护栏守的是**已删端点**的实现）⇒ 端点没了 ⇒ 用例改成
+    #    断言「**端点确实没了**」。
+    #
+    # ⚠️ **别再拿板载 stop 测事件循环** —— 那个端点（连同 ``board_mic.py``）
+    #    已经删了 ⇒ 这条护栏已经没有对应的被测对象。
     st, d = api("POST", "/api/qwen3-asr/live/board/start",
                 json.dumps({"device": "hw:1,0"}).encode("utf-8"),
                 {"Content-Type": "application/json"}, timeout=30)
-    check("U8 板载采集能起来", st == 200 and d.get("running") is True,
-          f"st={st} {str(d)[:150]}")
-    try:
-        time.sleep(4)
-        t0 = time.monotonic()
-        st, d = api("POST", "/api/qwen3-asr/live/board/stop", timeout=30)
-        dt = time.monotonic() - t0
-        print(f"  板载 stop 耗时 {dt:.2f}s · 退出码 {d.get('last_exit')}")
-        check("U8 板载 stop 不堵死事件循环（远快于 grace）",
-              dt < BOARD_STOP_MAX_SEC, f"{dt:.2f}s")
-        check("U8 agent 优雅退出（退出码 0，不是 -9/SIGKILL）",
-              d.get("last_exit") == 0, f"last_exit={d.get('last_exit')}")
-        # 收尾后不能有残留的板载实时会话（否则会占着 SDK 会话到 TTL）
-        snap2 = api_state()
-        live = snap2.get("live") or {}
-        check("U8 stop 之后没有残留的板载实时会话",
-              not live.get("active") or live.get("source") != "board",
-              f"live={live}")
-    finally:
-        # 兜底：不管上面成没成，都把采集进程收掉（别留个占着声卡的孤儿）
-        try:
-            api("POST", "/api/qwen3-asr/live/board/stop", timeout=30)
-        except Exception:  # noqa: BLE001
-            pass
+    check("U8 板载采集端点**已删除**（404）", st == 404,
+          f"st={st} {str(d)[:120]}")
+    st, d = api("GET", "/api/qwen3-asr/live/board/status", timeout=30)
+    check("U8 板载状态端点**已删除**（404）", st == 404,
+          f"st={st} {str(d)[:120]}")
 
     # ---------------- U9 / U10 安全上下文的可发现性 ----------------
     # 浏览器只在**安全上下文**（https 或 localhost）里暴露
@@ -1351,7 +1483,9 @@ def verify_sources(page, shot_dir: Path) -> None:
     #   安全   → 不显示提示条（麦克风可用，V5 已验）
     #
     # 同一份脚本跑两遍就能覆盖两条：``WDNWEBUI_BASE`` 指向 http://<IP>:8000
-    # 与 https://<IP>:8443。
+    # 与 https://<IP>:8000。
+    # ⚠️ **8443 的 TLS 中继已退役**（2026-11-16）⇒ 安全上下文只可能来自
+    #    **https://<IP>:8000**（8000 端口直接跑 TLS）或 ``http://127.0.0.1``。
     secure = page.evaluate("() => !!window.isSecureContext")
     # 要点按钮就得先切到浏览器麦面板（按钮在那个面板里）。
     page.click('#asr-source-tabs .asr-source-tab[data-source=browser]')
@@ -1369,7 +1503,7 @@ def verify_sources(page, shot_dir: Path) -> None:
               hint is not None and hint.get("hidden") is False,
               f"hint={hint}")
         check("U9 提示条里写明了 https 访问地址",
-              bool(hint and ":8443" in (hint.get("text") or "")),
+              bool(hint and ":8000" in (hint.get("text") or "")),
               f"text={hint and hint.get('text')}")
         # 点一下 → 错误提示必须是**可读的**，不能被「已停止」盖掉。
         page.click("#asr-mic-btn")
@@ -3131,6 +3265,51 @@ def verify_leave_stops(page, shot_dir: Path) -> None:
             pass
 
 
+def _force_translate_off() -> None:
+    """把「实时翻译」关掉，跑完再还原。
+
+    ⚠️ **为什么必须关**（2026-11-28 实测踩到）——
+    「实时翻译」是**服务端的运行时状态**（**不落 config.jsonc**）⇒ 别的
+    脚本（``verify_asr_file_translate_ui.py`` 就会把它打开）开了不关 ⇒
+    **本脚本继承「翻译开着」**。
+
+    ⇒ 开着翻译时，画面字幕是「**原文 + 译文成对**」
+    （"Uh huh. 嗯嗯。Oh yeah, yeah! 哦，对啊！"）⇒ U14 / U15 那两条
+    「字幕里的每个词都在**最终文本**里」的断言**必然假失败**（最终文本
+    是纯英文的，字幕里混着中文译文）。
+
+    ⇒ 用 ``atexit`` 注册还原 ⇒ 正常结束 / 抛异常 / Ctrl-C 都能还原 ⇒
+    **回归结果与运行顺序无关**。
+    """
+    import atexit  # noqa: PLC0415
+
+    try:
+        _, st = api("GET", "/api/qwen3-asr/translate/status")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] 读实时翻译设置失败（跳过）：{exc}")
+        return
+    if not st.get("enabled"):
+        print("[INFO] 实时翻译本来就是关的 ⇒ 不用管")
+        return
+    restore = {"enabled": True, "target_lang": st.get("target_lang") or "zh-CN"}
+    print(f"[INFO] 实时翻译开着 ⇒ 本脚本期间**关掉**（跑完还原）：{restore}")
+
+    def _restore() -> None:
+        try:
+            api("POST", "/api/qwen3-asr/translate/settings",
+                json.dumps(restore).encode("utf-8"),
+                {"Content-Type": "application/json"})
+            print("[INFO] 实时翻译已还原")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] 还原实时翻译失败：{exc}")
+
+    atexit.register(_restore)
+    api("POST", "/api/qwen3-asr/translate/settings",
+        json.dumps({"enabled": False,
+                    "target_lang": restore["target_lang"]}).encode("utf-8"),
+        {"Content-Type": "application/json"})
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--headful", action="store_true")
@@ -3145,6 +3324,9 @@ def main() -> int:
         print("[SKIP] 找不到可用的 chromium（playwright install chromium 试试）")
         return 0
     print(f"[INFO] chromium: {exe}")
+
+    # ⚠️ **实时翻译必须先关掉**（理由见 `_force_translate_off` 的说明）
+    _force_translate_off()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(

@@ -15033,3 +15033,170 @@ arguments`）⇒ 症状是「**409 变成 500**」+「导出作业全挂」⇒
 回归（宿主 `verify_asr_file_translate_ui.py`）：钉住**紧挨下拉右边**
 （`rightOfSelect` + `sameRow` + 间距 ≤ 40px）**且在状态组左边**
 （`beforeStatus`）⇒ 防回退到「行尾」那版。
+
+---
+
+## ⚠️ ASR 卡：**「板载麦克风」那个来源整个去掉**（2026-11-28 用户要求）
+
+用户原话：「『流式语音识别』中去除『板载麦克风』的选项」。
+
+⇒ 卡片页面上的来源从**四个**变成**三个**：音频文件 / 含音轨的视频 /
+**浏览器麦克风**。
+
+⚠️ **本仓（宿主）只动了一处**：`scripts/verify_asr_wizard.py` 的
+`verify_sources()` —— 原来那几条断言（「有四个来源页签」「板载面板把设备
+列出来了」「板载 stop 不堵死事件循环」）守的是**已删掉的那个来源** ⇒
+改成断言「**它整个没了**」（页签 / 面板 / 控件 / 端点）。
+
+⇒ **卡片侧**（插件仓 `wdnapps-audio-chat`）删的是：`board_mic.py` 整个模块 +
+`/live/board/{devices,start,stop,status}` 四个端点 + 前端全部 board 分支 +
+manifest 的 `demo_guard` 条目。
+
+⚠️ **`/live/start` 的 `source` 仍然接受 `"board"`** —— 本仓的
+`tools/asr_mic_agent.py`（独立采集工具）还按这个值上报，它走
+`/live/start` → `/live/chunk` → `/live/finish`，**不碰**已删的那四个端点
+⇒ 那个工具仍然可用。
+
+⇒ **别把 `source` 改成只认 `"browser"`** —— 那会把宿主这个工具也一起打死。
+
+回归：宿主 `verify_asr_wizard.py`（78 通过 / 0 失败）+ 插件
+`verify_dub_export.py --no-npu`（69）+ `verify_dub_ui.py`（39）+
+`verify_dub_artifacts.py`（41）+ `verify_dub_artifacts_ui.py`（34）+
+`verify_asr_file_translate_ui.py`（39）全绿。
+
+---
+
+## ⚠️ ASR 卡：「实时识别」**独立成区**（2026-11-28 用户要求）
+
+用户原话：「放在『实时翻译』中的『开始识别』『停止』按钮，是否另开一个
+『实时识别』的卡槽区去放置，更合理？同时综合考虑『浏览器麦克风』中
+『实时识别』部分也是单独放」。
+
+⇒ **卡片侧**（插件仓 `wdnapps-audio-chat`）把「开始识别 / 停止」从
+「实时翻译」那一行搬出来，把浏览器麦采集控件从「输入来源」搬出来 ⇒
+两者合并成一个**顶层独立区** `#asr-rec-block`（里面两行按来源互斥：
+`#asr-rec-run` / `#asr-rec-mic`）。
+
+⇒ **本仓（宿主）只动了回归脚本**：
+
+* `scripts/verify_asr_wizard.py`
+  * V5：原来断言 `#asr-live-block` 可见 ⇒ 改成断言**麦克风那一行**
+    （`#asr-rec-mic`）可见 **且**文件那一行（`#asr-rec-run`）藏着；
+  * U2 / U3：断言两行**互斥** + 「实时识别」区**本身**一直可见；
+* `scripts/verify_asr_file_translate_ui.py`
+  * 翻译块**不在**「实时识别」区里（原断言查的是已删的 `#asr-live-block`
+    ⇒ 改查 `#asr-rec-block`）。
+
+⚠️ **8443 的 TLS 中继已退役**（2026-11-16）⇒ 前端提示里的
+「请改用 https://\<host\>:8443」已改成 **`:8000`** ⇒ U9 那条断言也跟着
+从 `:8443` 改成 `:8000`。
+
+⚠️ **写 `page.evaluate` 里的 JS 注释要用 `//`，不能用 `#`** —— `#` 是
+Python 注释 ⇒ 混进 JS 字符串 ⇒ `SyntaxError: Invalid or unexpected
+token`（实测踩过：`_panel_state()` 整个 evaluate 直接炸掉）。
+
+⚠️ **回归素材在 `/tmp`（tmpfs）⇒ 板子重启就没了** ⇒ 跑回归前先跑
+`.venv/bin/python scripts/make_asr_live_wav.py` +
+`.venv/bin/python scripts/make_asr_ref_video.py`（长视频用
+`--src /tmp/asr_ref/asr_long_90s.wav --dst /tmp/asr_ref/asr_long_90s.mp4`
+补）⇒ 否则 V5 / U18 / U20~U22 / U25 会**静默 SKIP**（素材缺失不算失败
+⇒ 覆盖率看着高，其实没跑）。
+
+### ⚠️⚠️ 「实时翻译」是**运行时状态** ⇒ 回归脚本之间会**互相污染**（2026-11-28 实测踩到）
+
+⚠️ `POST /api/qwen3-asr/translate/settings` 改的是**服务端的内存**
+（**不落 config.jsonc**）⇒ 脚本开了不关 ⇒ **后面跑的脚本全部继承**
+「翻译开着」。
+
+⇒ **实测症状**：`verify_asr_file_translate_ui.py` 跑完（它把实时翻译打开
+且**原来不还原**）⇒ 紧接着跑 `verify_asr_wizard.py` ⇒ **U14 / U15 假失败**：
+
+```
+字幕@2s = "Uh huh. 嗯嗯。Oh yeah, yeah! 哦，对啊！He wasn't even that big…"
+最终文本: "Uh huh. Oh yeah, yeah! He wasn't even that big when I started list…"
+[FAIL] U14 字幕内容都在最终文本里（不含会被回滚的猜测）
+```
+
+⇒ 开着翻译时，画面字幕是「**原文 + 译文成对**」⇒ 那些**中文词**当然
+不在**纯英文**的最终文本里 ⇒ 断言必然红。
+
+⇒ **两处都修了**（让回归结果**与运行顺序无关**）：
+
+* `scripts/verify_asr_file_translate_ui.py` —— 跑之前**记下原值**，在
+  `finally` 里**原样写回**；
+* `scripts/verify_asr_wizard.py` —— `main()` 开头调 `_force_translate_off()`：
+  开着就**关掉**，并用 **`atexit`** 注册还原（正常结束 / 抛异常 / Ctrl-C
+  都能还原）。
+
+⚠️ **还有三个脚本会把实时翻译打开且不还原**（同样会污染后续回归）：
+`verify_asr_video_dual_subtitle.py` / `verify_asr_translate_toggle.py` /
+`verify_asr_seek_translate.py` / `verify_asr_file_translation_e2e.py`
+⇒ 跑完它们**顺手把开关关掉**（或者照上面那个模式补还原）。
+
+⚠️ **字幕类断言（U14 / U15 / U18）默认要求「实时翻译是关的」** ——
+它们断言的是「字幕里的每个词都在**最终文本**里」⇒ 开着翻译就不成立。
+
+### ⚠️ U18「当前词一致」那条断言的**已知边缘情况**（2026-11-28 实测定位）
+
+`verify_asr_wizard.py` 的 U18 有一条会**偶发**红：
+
+```
+✗ U18 画面字幕与文字转写框的**当前词**一致
+  (['PTSD', '！', '你', '某'] vs ['PTSD', '', '你', '某'])
+```
+
+⚠️ **根因是两边「标当前词」的**范围**不一样**（**不是**本次改动引起的）：
+
+| | 标当前词的行 |
+|---|---|
+| 画面字幕 `_renderVideoSubtitle` | **所有可见行**（含「刚说完、还留着」的那一行） |
+| 文字转写框 `_transcriptPaint` | **只有当前行**（`rows[cur]`） |
+
+⇒ 播放头正好落在**跨行的词边界**上时（比如上一行最后一个词「！」的
+`end` 越过了下一行的 `start`）⇒ 画面字幕里**上一行**那个词仍带
+`.asr-sub-current` ⇒ 而转写框的当前行**此刻没有词在讲**
+（`rv.current = -1`）⇒ 两边差**一个词**。
+
+⚠️ 实测（浏览器里 dump 出来的）：`t=12.0` 时 `cur=7`、
+`rvCurrent=-1`、`rvCurrentWord=''` ⇒ 转写框显示「没有当前词」是**对的**。
+
+⚠️ **断言本身也偏严**：它拿 `sub.querySelector('.asr-sub-current')`
+（**整个字幕 DOM 里的第一个**）跟「当前行里的那个」比 ⇒ 两者**可能来自
+不同的行**。
+
+⚠️ **别把这个当成本次改动的回归** —— `_buildSubTimeline` / `_revealState`
+/ `_renderTranscript` / `_renderVideoSubtitle` **都不在本次 diff 里**。
+
+### ⚠️ `verify_dub_ui.py` 要先 `POST /api/qwen3-asr/reset`（2026-11-28 修）
+
+服务端会**记住**「上次识别」并把那个**源路径**回填到页面 ⇒ 页面拿它去
+请求 `/api/qwen3-asr/media` ⇒ 那个路径若在允许的根目录（`/userdata`）之外
+⇒ 媒体端点**回 400** ⇒ 浏览器控制台记一条 error ⇒ 「页面没有 JS 报错」
+那条断言**假失败**。
+
+⇒ 插件 `verify_dub_ui.py` 现在开跑前显式 `POST /api/qwen3-asr/reset`
+⇒ 前置条件不靠运气。
+
+---
+
+## ⚠️⚠️⚠️ ASR 卡：「清空」在**麦克风**来源下要**真清干净**（2026-11-28 用户报）
+
+用户原话：「选『浏览器麦克风』，然后『实时结果』有结果输出，但是点击
+『清空』之后，**实时翻译的结果并未清空**」。
+
+⇒ **根因在插件侧**（`wdnapps-audio-chat`）：「清空」只清了**本地的显示状态**，
+**没停实时会话** ⇒ 服务端继续识别、继续把句子送去翻译 ⇒ 译文（和原文）
+又长回来。
+
+⇒ **本仓（宿主）只动了回归脚本**：`scripts/verify_asr_wizard.py` 新增
+**V11**（8 条断言）—— 麦克风 ⇒ 点「清空」⇒ 句子流空了 / 译文没了 /
+镜像 span 空了 / `_live.segments` 清了 / **实时会话真的停了** /
+提示行 =「已清空」/ 翻译状态行不再挂「已译 N 句」/ **等 10 s 后没又长回来**。
+
+⚠️ **V11 依赖假麦克风**（Chromium 的 `--use-file-for-fake-audio-capture`）
+⇒ 跟 V5 / V6a / V6b / V6c 同一条浏览器 ⇒ 跑在同一段里。
+
+⚠️ **插件侧还有一条服务端改动**：`POST /api/qwen3-asr/reset` 现在**一并停掉
+实时会话** ⇒ **端点从同步改成 async**（停实时会话要 await）⇒ 停 worker
+那 1.25 s 的阻塞改用 `run_in_threadpool` ⇒ **不占事件循环**（效果跟原来
+那个同步端点一样）。⇒ 所有 `POST /reset` 的调用方都是 HTTP ⇒ **透明**。
