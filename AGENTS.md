@@ -4958,6 +4958,29 @@ TTS 卡的接口),`wizard.json` 里只有占位 ⇒ 卡片在 `wizard:step-rende
 第六节原来写「绿牙是模型自身的产物」—— **已被本轮推翻**(decoder 原始输出
 的牙齿是白的),已在该文档里订正。
 
+### 数字人「换形象后点开始说话又跳回原图」(2026-11-30)
+
+用户报:「我在功能页左边选择了新的形象后,点击开始说话,又跳回原来的图片」。
+
+⇒ **三处叠加**,都在 `app/apps/digital_human/static/app.js`:
+
+| 位置 | 坑 | 修法 |
+|---|---|---|
+| `selectAvatar()` | 换形象**不清舞台** —— 播过一次之后 placeholder(当前形象的首帧预览)被**永久藏起**,`dh-frame.src` 一直指着**上一作业**的最后一帧 ⇒ 换形象后舞台纹丝不动,用户看到的还是旧形象 | 形象变了 ⇒ `resetStage()`:清 `dh-frame.src`、露出 placeholder、停掉正在播的旧形象 |
+| `speak()` | 起新作业前**不停旧播放循环** ⇒ `state.playing` 一直 true ⇒ 新作业的 `showLiveFrame` 里 `if (!state.playing)` 不成立 ⇒ **新作业的帧永远上不了舞台**;而旧循环拿着**旧 job** 的 `frame_url` 继续换帧 ⇒ 用户看着就是「又跳回原来的形象」 | 起作业前 `stopJobPolling()` + `resetStage()`(内部会 `stopPlayback()`) |
+| `loadFrame()` | `frameCache` 只按**帧号**做 key、**不带 job id** ⇒ 新作业的第 0 帧命中旧作业留下的 `Image` 对象 ⇒ 舞台上还是旧画面 | key 改成 `job.id + ":" + index` |
+
+⚠️ `showLiveFrame` 里那个 `if (!state.playing)` 是**有意为之**(播放中不抢帧)
+—— 所以必须保证**起新作业时 `state.playing` 已经是 false**,否则新帧上不了台。
+
+⚠️ 这三处只在「**已经播过一次**」之后才显形 —— 从零开始的测试跑一百遍
+也是绿的 ⇒ 回归脚本必须先跑一个作业再换形象。
+
+**回归**:`scripts/verify_digital_human_avatar_switch.py`(8 条,mock 数字人的
+作业接口 ⇒ 不跑 TTS、不占 NPU;mock 的音频是**合法**的静音 WAV,否则流式
+作业的收摊条件「音频放完 **且** 作业跑完」永远不满足,按钮一直 disabled)。
+回退修复后 3 条失败(精确复现用户现象)。
+
 ### `swcap_to_model` 的**候选列表** + 「首选没装 ⇒ 回退」
 
 **`model_id` 是偏好,不是唯一解** —— 卡片按 **capability** 取 session

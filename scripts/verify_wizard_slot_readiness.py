@@ -91,7 +91,9 @@ def open_wizard(browser, instances):
     「上次打开的卡片」，向导 mount 里的 _probeEnv 会立刻拉 /api/compute。
     route 装晚了那次请求就打到真后端了（板子上真在跑的模型会污染判据）。
     """
-    ctx = browser.new_context(viewport={"width": 1400, "height": 900})
+    # ⚠️ 板端是**自签证书** ⇒ 不放行的话直接 ERR_CERT_AUTHORITY_INVALID。
+    ctx = browser.new_context(viewport={"width": 1400, "height": 900},
+                              ignore_https_errors=True)
     page = ctx.new_page()
     page.on("pageerror", lambda e: print(f"  [pageerror] {e}"))
     calls: list[tuple[str, dict]] = []

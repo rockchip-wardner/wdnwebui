@@ -22,7 +22,7 @@
   "frontend": {
     "template": "/static/apps/digital-human/template.html",
     "js": [
-      "/static/apps/digital-human/app.js?v=30"
+      "/static/apps/digital-human/app.js?v=31"
     ],
     "css": [
       "/static/apps/digital-human/app.css?v=12"

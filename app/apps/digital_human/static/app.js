@@ -468,7 +468,9 @@
   }
 
   function selectAvatar(id) {
-    state.avatarId = id || "";
+    const next = id || "";
+    const changed = next !== state.avatarId;
+    state.avatarId = next;
     try {
       if (state.avatarId) {
         window.localStorage.setItem(AVATAR_STORE_KEY, state.avatarId);
@@ -478,9 +480,30 @@
     } catch (e) { /* 隐私模式 / 无 localStorage */ }
     renderAvatarPicker();
     updateStagePreview();
+    if (changed) resetStage();
     // 舞台比例跟着换
     const a = state.avatars.filter((v) => v.id === state.avatarId)[0];
     if (a) applyStageRatio(a.width, a.height);
+  }
+
+  // 把舞台**撤回到「当前形象的首帧预览」**。
+  //
+  // 为什么需要：舞台上那帧是**上一个作业**渲染出来的。一旦播过，
+  // placeholder（里面是当前形象的首帧预览）就被藏起来了，`dh-frame.src`
+  // 也一直指着旧作业的最后一帧 ⇒ 换形象之后舞台纹丝不动，用户看到的是
+  // 「旧形象的最后一帧」；再点「开始说话」，新作业的帧还没渲出来的那几秒
+  // 里还是它 ⇒ 看着就像「又跳回原来的形象」。
+  function resetStage() {
+    // 旧形象的话还在播 ⇒ 停掉（换形象了，旧画面没意义）
+    if (state.playing || state.live) stopPlayback();
+    state.frameCache.clear();
+    state.liveFrame = -1;
+    if (el.frame) {
+      el.frame.removeAttribute("src");
+      el.frame.classList.remove("is-visible");
+    }
+    if (el.placeholder) el.placeholder.classList.remove("is-hidden");
+    if (el.frameInfo) el.frameInfo.textContent = "";
   }
 
   function updateStagePreview() {
@@ -927,6 +950,19 @@
     state.live = false;
     state.audioEnded = false;
     state.renderSamples = [];
+    // ⚠️⚠️ 起新作业前必须**停掉上一个作业的播放循环 + 轮询**。
+    //
+    // 不停的话会出两个用户可见的怪现象：
+    //
+    // 1. `state.playing` 一直是 true ⇒ 新作业的 ``showLiveFrame`` 里那个
+    //    ``if (!state.playing)`` 不成立 ⇒ **新作业的帧永远上不了舞台**；
+    // 2. 旧循环拿着**旧 job** 的 ``frame_url`` 继续换帧 ⇒ 舞台上是上一个
+    //    形象的画面 —— 用户看着就是「换了形象，点开始说话又跳回原来的图片」。
+    //
+    // 顺带把舞台撤回到当前形象的首帧预览（新帧渲出来前不会闪旧画面）。
+    // ⚠️ ``resetStage()`` 内部会停掉正在进行的播放。
+    stopJobPolling();
+    resetStage();
     state.busy = true;
     syncSpeakButton();
     el.cancelBtn.classList.remove("hidden");
@@ -996,11 +1032,15 @@
   // 播放
   // ------------------------------------------------------------------ //
   function loadFrame(job, index) {
-    let img = state.frameCache.get(index);
+    // ⚠️ 缓存键必须带 **job id** —— 只用帧号的话，新作业的第 0 帧会命中
+    // 旧作业留下的 Image 对象 ⇒ 舞台上显示的是**上一个形象**的画面
+    // （换形象后点「开始说话」，看到的还是旧形象接着说话）。
+    const key = job.id + ":" + index;
+    let img = state.frameCache.get(key);
     if (!img) {
       img = new Image();
       img.src = job.frame_url + index;
-      state.frameCache.set(index, img);
+      state.frameCache.set(key, img);
     }
     return img;
   }
