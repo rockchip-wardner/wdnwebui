@@ -4791,6 +4791,37 @@ capability 取 session,`get_session`,不认 model_id):
 **找实例统一走 `_pickInst(cands)`**:优先 running/loading,其次 error 终态 ——
 同模型可能有多个卡位的实例,取首个未必是活的那个。
 
+### 「本机内置 NPU only」模型(`requires_cards == 0`)
+
+数字人的 **LiteAvatar**(`lite-avatar`)只跑在板子**自带的 RK3588 NPU** 上 ——
+它**不占任何 EP 协卡**,实例的卡号是哨兵 **-1**
+(`registry.CARD_LOCAL_ONLY`)。这条路径上有三个坑,都踩过:
+
+| 位置 | 坑 | 修法 |
+|---|---|---|
+| 前端 `_resolvePin` | 旧写法 `Math.max(1, requires_cards \|\| 1)` 把**显式声明的 0** 顶成 1(后端 `static_requires_cards` 早就为同一件事修过)⇒ 这类模型被硬钉到 0 号协卡 ⇒ **卡位级匹配永远对不上**(实例卡号 -1,而 `_instanceCards` 只收 >= 0 的卡)⇒ env 步明明加载好了却显示 ⚠,「一键开启所需模型」按钮也永远亮着 | `requires_cards === 0` ⇒ 卡位留 **null**(= 任意位置):env 步按 `model_id` 匹配;「一键开启」POST 时**不传卡号** —— 后端对 `requires_cards == 0` 的模型自动用 `(-1, 0)` 槽位(`app/system/api/compute.py::start_instance`) |
+| 单卡策略 `_planSingleCard` | 「一张协卡放不下两个模型」只对**占卡**的模型成立 ⇒ 数字人卡同时要「嘴型模型(本机 NPU)」+「TTS(一张协卡)」,按**组数**判会误判成「刚需两个模型」⇒ 单卡板直接 blocked,而它明明放得下 | 冲突口径只数 `requires_cards > 0` 的组;这类组 <= 1 时**保留全部能力组**(本机 NPU 的模型不占协卡,照样要它) |
+| 后端 `set_active_app` | 增量写 `compute.autostart` 时把哨兵卡号 **-1** 写进去 ⇒ autostart 的 schema 要求 `npu_index >= 0`(`_validate_autostart_entry`)⇒ **整份**算力配置在保存时被 422 拒掉 | 这类模型**不进 autostart**(记一条 info 日志)。代价:它开机不自启 —— 用户在算力页手动启用一次,或走向导的「一键开启」 |
+
+**回归**:`scripts/verify_digital_human_wizard.py`(26 条,mock `/api/compute`,
+不启停任何模型)。
+
+### 数字人卡的向导(2026-11-30)
+
+数字人卡**原来没有向导** —— 点进去直接跳功能页,用户要自己判断「嘴型模型加载了
+没、TTS 加载了没」,等点「开始说话」才吃一句 503。
+
+⇒ 补了向导(`app/apps/digital_human/static/wizard.json`):**第 1 页就是
+env_check**(嘴型渲染 + 语音合成两条能力),第 2/3 页选形象 / 音色,最后完成
+配置。`swcap_to_model` 声明两条能力:`swcap_avatar_render` → `lite-avatar`
+(**不写 `npu_index`** —— 本机 NPU only,见上)、`swcap_text_to_speech` →
+`qwen3-tts`(`npu_index: 1`,与 TTS 卡一致)。
+
+形象 / 音色两个下拉的选项**运行时**才知道(形象来自本地素材目录、音色来自
+TTS 卡的接口),`wizard.json` 里只有占位 ⇒ 卡片在 `wizard:step-rendered` 里
+自己灌(`onWizardStepRendered`),并在 `wizard:field-change` 里记住选择(换步
+会重建 body,不记就会被无声冲掉)。
+
 ### `swcap_to_model` 的**候选列表** + 「首选没装 ⇒ 回退」
 
 **`model_id` 是偏好,不是唯一解** —— 卡片按 **capability** 取 session

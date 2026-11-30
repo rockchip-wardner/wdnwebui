@@ -417,16 +417,36 @@
     for (const id of _candidateModels(cap, pin, providers)) {
       const meta = byId[id];
       if (!meta) continue;                  // 没装 → 下一个候选
+      // ⚠️ **requires_cards == 0 = 「本机内置 NPU only」**（数字人 LiteAvatar）
+      // —— 它**不占任何 EP 协卡**（卡号哨兵 -1，见 registry.CARD_LOCAL_ONLY）。
+      //
+      // 旧写法 `Math.max(1, requires_cards || 1)` 把显式声明的 **0** 顶成 1
+      // —— 后端的 static_requires_cards 早就为同一件事修过（注释里写着
+      // 「那个 `or 1` 会把显式声明的 0 变成 1」），前端这份漏了。
+      // 后果：这类模型被硬钉到 0 号协卡 ⇒ 卡位级匹配永远对不上（它的实例
+      // 卡号是 -1，而 _instanceCards 只收 >= 0 的卡）⇒ env 步明明加载好了
+      // 却显示 ⚠（alt），「一键开启」按钮也永远亮着。
+      //
+      // ⇒ 这类模型的卡位留 **null**（= 任意位置）：env 步按 model_id 匹配，
+      // 「一键开启」POST 时不传卡号 —— 后端对 requires_cards==0 的模型自动
+      // 用 (-1, 0) 槽位（见 app/system/api/compute.py::start_instance）。
+      const rawCards = Number(meta.requires_cards);
+      const localOnly = Number.isInteger(rawCards) && rawCards === 0;
       // 卡位按**这个模型**要的卡数算：钉 9B（2 张）退到 4B（1 张）时不能
       // 还占 2 张 —— 后端 POST 会对 npu_index 里的每一张各起一个实例。
-      const want = Math.max(1, Number(meta.requires_cards) || 1);
+      const want = localOnly ? 0 : Math.max(1, rawCards || 1);
       const pinned = (pin && pin.npu_index != null)
         ? (Array.isArray(pin.npu_index) ? pin.npu_index : [pin.npu_index])
         : null;
-      let cards = (pinned && pinned.length >= want)
-        ? pinned.slice(0, want)
-        : (modelCards || []).slice(0, want);
-      if (cards.length < want) continue;     // 本机卡不够 → 换下一个候选
+      let cards = null;
+      if (localOnly) {
+        cards = null;                        // 本机 NPU —— 没有协卡可钉
+      } else {
+        cards = (pinned && pinned.length >= want)
+          ? pinned.slice(0, want)
+          : (modelCards || []).slice(0, want);
+        if (cards.length < want) continue;   // 本机卡不够 → 换下一个候选
+      }
       const preferred = (pin && pin.model_id) || null;
       return {
         model_id: id,
@@ -1075,6 +1095,21 @@
     };
   }
 
+  // 这个模型要占几张 EP 协卡。
+  //
+  // **0 = 「本机内置 NPU only」**（数字人 LiteAvatar）—— 它只跑在板子自带
+  // 的 RK3588 NPU 上，不占协卡（卡号哨兵 -1，见 registry.CARD_LOCAL_ONLY）。
+  // 返回 null = 不知道（模型没装 / 清单没拿到）⇒ 调用方保守处理。
+  function _modelEpCards(supportedModels, modelId) {
+    if (!Array.isArray(supportedModels) || !modelId) return null;
+    for (const m of supportedModels) {
+      if (!m || m.id !== modelId) continue;
+      const n = Number(m.requires_cards);
+      return Number.isInteger(n) && n >= 0 ? n : 1;
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------ //
   // 单卡策略（v0.24）                                                   //
   // ------------------------------------------------------------------ //
@@ -1107,9 +1142,26 @@
     const npu = (envCheck.modelCards && envCheck.modelCards[0] != null)
       ? envCheck.modelCards[0] : 0;
 
+    // ⚠️ **只把「占协卡」的组算进冲突口径** —— 「本机内置 NPU only」的模型
+    // （requires_cards == 0，数字人 LiteAvatar）只跑在板子自带的 RK3588
+    // NPU 上，**不占任何 EP 协卡** ⇒ 单卡板上跟别的模型不冲突。
+    //
+    // 数字人卡同时要「嘴型模型（本机 NPU）」+「TTS（一张协卡）」—— 按组数
+    // 判会误判成「刚需两个模型」⇒ 单卡板直接 blocked，而它明明放得下。
+    //
+    // 拿不到模型清单 ⇒ 保守当成占卡（维持旧行为）。
+    const cardGroups = groups.filter((g) => {
+      const m = (cfg.swcap_to_model || {})[g[0]];
+      const cards = _modelEpCards((envCheck && envCheck.supportedModels) || [],
+                                  m && m.model_id);
+      return cards === null ? true : cards > 0;
+    });
+
     // 单组（多数应用）：原样保留，只换卡号 —— 整组都要保留，不能只留第一项。
-    if (groups.length <= 1) {
-      const keep = groups.length ? groups[0] : [];
+    if (cardGroups.length <= 1) {
+      // 保留**全部**组（不只占卡的那一组）：本机 NPU 的模型不占协卡，
+      // 单卡板上照样要它 —— 它的卡位由 _resolvePin 解析成 null（任意位置）。
+      const keep = groups.reduce((acc, g) => acc.concat(g), []);
       return {
         active: true, blocked: false, baseCfg: cfg, npu,
         requiredCaps: declared,

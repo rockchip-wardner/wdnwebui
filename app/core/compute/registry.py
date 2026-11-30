@@ -5777,6 +5777,25 @@ class ComputeRegistry:
                     list(cards) if len(cards) > 1
                     else (cards[0] if cards else inst.npu_index)
                 )
+                # ⚠️ **「本机内置 NPU only」的模型不进 autostart** ——
+                # 它的卡号是哨兵 -1（不占任何 EP 协卡，见 CARD_LOCAL_ONLY），
+                # 而 autostart 的 schema 要求 npu_index >= 0
+                # （_validate_autostart_entry）。硬写进去会让**整份**算力
+                # 配置在保存时被 422 拒掉（连带其它条目一起废）。
+                #
+                # 代价：这类模型（数字人 LiteAvatar）开机不会自启 —— 用户在
+                # 算力页手动启用一次，或走向导的「一键开启」。
+                if isinstance(target_npu, list):
+                    bad_cards = [int(x) for x in target_npu if int(x) < 0]
+                else:
+                    bad_cards = [int(target_npu)] if int(target_npu) < 0 else []
+                if bad_cards:
+                    LOG.info(
+                        "compute.active_app=%s: %s runs on the board's own NPU "
+                        "(card sentinel %s) — it cannot be expressed in "
+                        "compute.autostart, skipped",
+                        app_id, inst.model_id, bad_cards)
+                    continue
                 # 维护同卡唯一性 —— 同卡的旧条目**只有**在「不能与新模型共卡」
                 # 时才是陈旧的（感知链内部的组合允许共卡），
                 # 见 _merge_autostart_entry。

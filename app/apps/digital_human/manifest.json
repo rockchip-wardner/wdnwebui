@@ -6,10 +6,14 @@
   "version": "0.1.0",
   "preview_video": "/static/apps/digital-human/preview.mp4",
   "preview_image": "",
-  "software_capabilities": [],
+  "software_capabilities": [
+    "swcap_avatar_render",
+    "swcap_text_to_speech"
+  ],
   "hardware_capabilities": [
     "hwcap_audio_output"
   ],
+  "wizard_config": "wizard.json",
   "backend": {
     "module": "app.apps.digital_human",
     "register_api": "register_api",
@@ -18,7 +22,7 @@
   "frontend": {
     "template": "/static/apps/digital-human/template.html",
     "js": [
-      "/static/apps/digital-human/app.js?v=28"
+      "/static/apps/digital-human/app.js?v=29"
     ],
     "css": [
       "/static/apps/digital-human/app.css?v=11"

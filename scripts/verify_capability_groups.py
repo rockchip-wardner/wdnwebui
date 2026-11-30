@@ -107,19 +107,21 @@ class _FakeRegistry:
 
 # --------------------------------------------------------------------------- #
 print("=== 1. 能力词表（wdnai 唯一权威定义）===")
-# 12 个成员。``swcap_vision_depth``（Depth Anything V3）、
+# 13 个成员。``swcap_vision_depth``（Depth Anything V3）、
 # ``swcap_text_to_image``（Qwen-Image）、``swcap_audio_asr``（Qwen3-ASR）、
 # ``swcap_translate``（HY-MT1.5 翻译模型）、``swcap_decision``
-# （Intern-Decision 结构化决策模型）是 SDK 后续加入的，之前的断言
+# （Intern-Decision 结构化决策模型）、``swcap_avatar_render``
+# （数字人 LiteAvatar 的嘴型渲染）是 SDK 后续加入的，之前的断言
 # 还写着 7 个 —— 词表以 SDK 为准，这里同步过来。
 EXPECTED = {
     "swcap_text_chat", "swcap_vision_chat", "swcap_vision_grounding",
     "swcap_audio_chat", "swcap_vision_embedding", "swcap_text_to_speech",
     "swcap_tool_call", "swcap_vision_depth", "swcap_text_to_image",
     "swcap_audio_asr", "swcap_translate", "swcap_decision",
+    "swcap_avatar_render",
 }
 check(set(SoftwareCapability.values()) == EXPECTED,
-      "枚举恰为 12 个成员", str(SoftwareCapability.values()))
+      "枚举恰为 13 个成员", str(SoftwareCapability.values()))
 
 print("\n=== 2. worker manifest 校验必须拒绝非枚举能力 ===")
 from app.core.compute.workers import _validate                  # noqa: E402
@@ -313,6 +315,19 @@ try:
     written = _fake_cfg.writes[0][1].get("autostart") if _fake_cfg.writes else None
     check(isinstance(written, list) and len(written) == 1,
           "多组共用同一实例 → autostart 只记一条（不重复）", str(written))
+
+    # 「本机内置 NPU only」的模型（数字人 LiteAvatar）：卡号哨兵 **-1**
+    # ⇒ **不能**进 autostart —— autostart 的 schema 要求 npu_index >= 0
+    # （_validate_autostart_entry），写进去会让**整份**算力配置在保存时
+    # 被 422 拒掉（连带其它条目一起废）。
+    _fake_cfg.writes.clear()
+    local_only = [_mk_instance("lite-avatar", -1, ["swcap_avatar_render"])]
+    ComputeRegistry.set_active_app(
+        _FakeRegistry(local_only), "digital-human", ["swcap_avatar_render"], None)
+    written = _fake_cfg.writes[0][1].get("autostart") if _fake_cfg.writes else None
+    check(not written,
+          "本机 NPU only 的模型不进 autostart（卡号哨兵 -1 表达不了）",
+          str(written))
 finally:
     _reg_mod.get_config = _real_get_config
 

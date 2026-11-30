@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright
 import sys, time
 
 APPS = ["text-chat", "tts", "video-detection", "video-retrieval", "video-target-detection", "video-target-localization",
-        "media-generator", "image-editor"]
+        "media-generator", "image-editor", "digital-human"]
 
 def main():
     with sync_playwright() as p:
@@ -23,7 +23,8 @@ def main():
             url = f"https://127.0.0.1:8000/#{app_id}"
             print(f"\n=== {app_id} ===")
             # 每个 app 独立 context — 干净 storage,避免 cross-test 干扰
-            ctx = browser.new_context()
+            # ⚠️ ignore_https_errors:板子跑的是自签证书(https://127.0.0.1:8000)
+            ctx = browser.new_context(ignore_https_errors=True)
             page = ctx.new_page()
             page.on("pageerror", lambda e, app=app_id: print(f"  [{app}][pageerror] {e}"))
             try:
