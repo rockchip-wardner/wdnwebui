@@ -180,6 +180,41 @@ commit 仍能按 SHA 访问）。
         ⚠️ 单元**必须以 `rockchip` 身份跑**（Playwright 的浏览器在
         `/home/rockchip/.cache/ms-playwright` ⇒ 以 root 跑会报
         `Executable doesn't exist at /root/.cache/ms-playwright/...`）。
+      - ⚠️⚠️ **恢复路径会把 TTS 变成「永远加载不上」（2026-11-30 实测补记）**
+        —— 上面说的「重启板子」之所以是**唯一**出路，是因为**服务重启救不回来**：
+
+        * 触发链：某句 TTS 推理烧穿 worker 的 60 秒预算
+          （`app/core/compute/workers/_base.py:159 _INFER_TIMEOUT_SEC = 60.0`）
+          ⇒ `proxy.py::_schedule_recovery` → `registry.recover_wedged_instance()`
+          ⇒ `stop_instance_local()` + **重新 spawn** + `bind_instance()`；
+        * ⚠️ **重新 spawn 时用的是 `eager_load=False`**
+          （`registry.py:4020-4025`）⇒ `_worker_npu_arg()` 返回**空列表**
+          ⇒ **命令行里没有 `--npu`**：
+
+          ```bash
+          # 健康的（boot autostart 路径）：
+          compute_worker.py --model qwen3-tts --local-only --npu 1 --device-id 0003:31:00.0
+          # 恢复路径拉起来的（❌ 少了 --npu）：
+          compute_worker.py --model qwen3-tts --local-only --device-id 0003:31:00.0
+          ```
+          ⇒ worker 端**不会自己加载模型** ⇒ 只能靠 `bind_instance()` 的
+          load RPC；而 PCIe 卡这时已经卡死 ⇒ load 永远失败
+          ⇒ **`session not loaded; send action='load' first`** /
+          **`功能未启用: swcap_text_to_speech`** ⇒ **本板彻底失去 TTS**；
+        * 更糟：注册表还会**再起一个** worker（`spawn: 1 existing
+          qwen3-tts worker(s) ... proceeding to spawn a NEW worker`）⇒
+          有时还会误起在 **npu0**（`AssertionError: init speech_decoder
+          runtime failed`）⇒ 板子上出现**两个** TTS worker；
+        * ⇒ **排查口诀**：`ps -ef | grep "[c]ompute_worker.py --model qwen3-tts"`
+          ⇒ **命令行里没有 `--npu` 的那个就是残次品**
+          ⇒ `sudo -n kill -9 <pid>` 杀掉它（⚠️ worker 是 **root** 起的，
+          普通用户 `kill` **杀不掉**）；
+          ⇒ 但**杀它救不回 TTS** ⇒ 还是要**重启板子**；
+        * ⚠️ **`pgrep -f "compute_worker.py --model qwen3-tts"` 会匹配到
+          你自己的 shell** ⇒ 在 shell 里用这个模式杀进程会**把自己也杀掉**
+          （实测：整个 bash 命令被 SIGKILL）⇒ 要用 `pgrep -f
+          "compute_worker[.]py --model qwen3-tts"`（方括号避开自匹配）
+          或直接按 pid 杀。
     - **明文撞 HTTPS 端口现在会留明文日志**（`app/core/tls_logging.py`）：
       ```
       journalctl -u wdnwebui.service | grep '\[TLS\]'
