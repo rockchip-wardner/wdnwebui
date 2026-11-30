@@ -2868,6 +2868,41 @@ manifest 校验不过(插件 import 失败)时,模板里那一行占位符**没�
 > 那个卡)。后果是 `discover()` 每次请求都 import 一次不存在的模块并
 > `LOG.error`。**连元数据一起清掉**:`pip uninstall -y <pkg>`。
 
+### 同一个 card id 被两个插件包注册 ⇒ **谁赢看目录遍历顺序**(2026-11-30 实测)
+
+上游重构把一张卡从一个插件包**搬**到另一个包时,旧包**没被卸载**,
+两个包就会各自注册**同一个** entry point 名 ⇒ `discover()` 报
+`[FATAL] duplicate card id 'xxx'`。
+
+⚠️ **但这不是"卡片没了"** —— `manifest.py:195` 是**先到先得**:
+第一个进 `seen_ids` 的**留下来继续工作**,后来的那个被 `continue` 掉。
+所以症状不是 404,而是:
+
+* 每条 `[FATAL] duplicate card id` 日志(见下面的刷屏量级);
+* **真正的雷:谁先被遍历到是"不确定"的** —— entry point 的枚举顺序来自
+  `importlib.metadata` 遍历 `site-packages` 的**文件系统顺序** ⇒
+  **pip 重装(哪怕只是卸载再装另一个包)就可能把它翻转** ⇒ 上线的是哪一份
+  实现会**随环境漂移**。
+
+> **真机复现(2026-11-30)**:`class-analyzer` 同时存在于
+> `wdnapps_class_analyzer`(独立包)和 `wdnapps_video_analyzer`(合并后的包)。
+> 两份实现**差别很大**(独立版缺 `static/preview.mp4`、`api.py` 少一条
+> `/paths` 路由、`static/{app.js,template.html,wizard.json}` 全部不同)。
+> 当时是合并版赢了(所以卡能用);但只要 pip 重排了 `site-packages` 的目录
+> 顺序,**独立版就会顶上来把旧实现推上线**。
+
+⇒ **修法:把旧包彻底卸掉**(`pip uninstall -y <旧包>` + 源码 checkout 移走),
+让这张卡**只有一个** entry point 源。判据用**只属于其中一份的路由/文件**
+去问 live 服务(本例:`/api/class-analyzer/paths` 只有合并版有 ⇒ 它在服务里)。
+
+⚠️ **别只看日志说"FATAL"就断定卡片 404** —— 先按上面的办法确认
+**到底哪一份在服务里**,再决定修哪边。
+
+⚠️ **日志刷屏量级**:前端每秒 `PUT /api/compute/active-app` ⇒ 每次触发一次
+`discover()` 全量重扫 ⇒ **每 5 秒**一条 `loaded N plugin card(s)` +
+一条 `[FATAL] duplicate card id` ⇒ 30 分钟 **1013** 条重复告警,
+直接把真正的报错淹掉。排查别的问题时先 `grep -v "core.manifest"`。
+
 ### 侧栏 7 项(左 nav)
 
 | `#hash` | 显示名 | 来源 |
