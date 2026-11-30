@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Update the wdnav / wdnai / wdndds / wdnhid SDKs and the five application
+# Update the wdnav / wdnai / wdndds / wdnhid SDKs and the four application
 # plugin packages wdnapps_video_analyzer / wdnapps_hdmi_processor /
-# wdnapps_audio_chat / wdnapps_media_generator / wdnapps_class_analyzer,
+# wdnapps_audio_chat / wdnapps_media_generator,
 # all installed in editable mode under .venv/src
 # Usage: ./update_rkwhl.sh
 #
@@ -221,7 +221,7 @@ verify_outputs() {
             # enough to guarantee that this package works.
             return 0
             ;;
-        wdnapps_video_analyzer|wdnapps_hdmi_processor|wdnapps_audio_chat|wdnapps_media_generator|wdnapps_class_analyzer)
+        wdnapps_video_analyzer|wdnapps_hdmi_processor|wdnapps_audio_chat|wdnapps_media_generator)
             # The application plugin packages are pure Python as well, so
             # they have no .so either; but what they need verified matters
             # more — whether the cards really registered (see the notes of
@@ -583,10 +583,6 @@ run_pkg wdnapps_audio_chat "$WARDNER_PKG_BASE/wdnapps_audio_chat.git#egg=wdnapps
 # Qwen-Image-2.1). Its cards run on the image capability of wdnai, so it
 # comes after wdnai as well.
 run_pkg wdnapps_media_generator "$WARDNER_PKG_BASE/wdnapps_media_generator.git#egg=wdnapps_media_generator"
-# The classroom-analysis plugin package (teacher / student behaviour
-# statistics). It consumes the vision-embedding capability of wdnai, so it
-# comes after wdnai as well.
-run_pkg wdnapps_class_analyzer "$WARDNER_PKG_BASE/wdnapps_class_analyzer.git#egg=wdnapps_class_analyzer"
 
 # The dependency audit runs **after every package has been processed**:
 # only then is the state of the venv the final state (the packages before
@@ -598,7 +594,7 @@ DEPS_AUDIT_OK=1
 audit_sdk_deps || DEPS_AUDIT_OK=0
 
 if [ ${#FAILED_PKGS[@]} -eq 0 ] && [ "$DEPS_AUDIT_OK" = "1" ]; then
-    echo "Update complete (wdnav / wdnai / wdndds / wdnhid / wdnapps_video_analyzer / wdnapps_hdmi_processor / wdnapps_audio_chat / wdnapps_media_generator / wdnapps_class_analyzer all succeeded)."
+    echo "Update complete (wdnav / wdnai / wdndds / wdnhid / wdnapps_video_analyzer / wdnapps_hdmi_processor / wdnapps_audio_chat / wdnapps_media_generator all succeeded)."
     exit 0
 fi
 

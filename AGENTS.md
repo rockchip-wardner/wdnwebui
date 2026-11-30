@@ -2941,7 +2941,7 @@ app/apps/<card_id>/
 | `video-detection` | `swcap_vision_chat` + `swcap_audio_chat`（两个模型） | `wdnapps_video_analyzer.cards.video_detection` | `wdnapps_video_analyzer` |
 | `video-target-detection` | `swcap_vision_chat` | `wdnapps_video_analyzer.cards.video_target_detection` (TargetDoc) | `wdnapps_video_analyzer` |
 | `video-target-localization` | `swcap_vision_grounding` | `wdnapps_video_analyzer.cards.video_target_localization` (LocatorDoc) | `wdnapps_video_analyzer` |
-| `class-analyzer` | `swcap_vision_embedding` | `wdnapps_class_analyzer.cards.class_analyzer` | `wdnapps_class_analyzer` |
+| `class-analyzer` | `swcap_vision_embedding` | `wdnapps_video_analyzer.cards.class_analyzer` | `wdnapps_video_analyzer` |
 | `usb-hid` | `swcap_vision_chat` + `swcap_tool_call`（**同组 → 同一模型**） | `wdnapps_hdmi_processor.cards.usb_hid`（手动透传 + AI 任务循环 `agent.py`） | `wdnapps_hdmi_processor` |
 
 ### 能力词表由 wdnai 定义，不许自造
@@ -6656,9 +6656,9 @@ advance. For one-off sync of a single SDK, `pip install -e
 fresh host, `bootstrap_wdndds_native.sh` is still required for apt
 deps + native lib vendoring.
 
-`update_rkwhl.sh` 同样驱动五个**卡片插件包**（`wdnapps_video_analyzer` /
-`wdnapps_hdmi_processor` / `wdnapps_audio_chat` / `wdnapps_media_generator` /
-`wdnapps_class_analyzer`），但它们是 pure-Python、没有 `.so` 可断言，改由
+`update_rkwhl.sh` 同样驱动四个**卡片插件包**（`wdnapps_video_analyzer` /
+`wdnapps_hdmi_processor` / `wdnapps_audio_chat` / `wdnapps_media_generator`），
+但它们是 pure-Python、没有 `.so` 可断言，改由
 `verify_plugin_cards` → `scripts/check_plugin_entrypoints.py` 校验
 「entry point 能解析 → manifest `"id"` 与 entry point 名逐字相同 → 卡片
 目录有 `static/`」。这组断言挡的是另一个静默失败：entry point 名照着包目录
@@ -6673,14 +6673,13 @@ deps + native lib vendoring.
 
 ## `vrepo` —— 工作区多仓库统筹（对标 Android `repo`）
 
-工作区里其实有 **10 个独立 git 仓库**（不是一个 submodule 树）：
+工作区里其实有 **9 个独立 git 仓库**（不是一个 submodule 树）：
 
 | 仓库 | 路径 | 远端 | 说明 |
 |---|---|---|---|
 | wdnwebui | `.` | `origin` | 本仓（.venv/ 已被 .gitignore 排除） |
 | wdnai | `.venv/src/wdnai` | `origin` | editable 安装，VLM/LLM SDK |
 | wdnapps_audio_chat | `.venv/src/wdnapps_audio_chat` | `origin` | editable 安装，音频卡片插件（语音生成 + 流式语音识别） |
-| wdnapps_class_analyzer | `.venv/src/wdnapps_class_analyzer` | `origin` | editable 安装，课堂分析卡片插件 |
 | wdnapps_hdmi_processor | `.venv/src/wdnapps_hdmi_processor` | `origin` | editable 安装，HDMI 卡片插件 |
 | wdnapps_media_generator | `.venv/src/wdnapps_media_generator` | `origin` | editable 安装，媒体生成卡片插件（文生图 / 图生图） |
 | wdnapps_video_analyzer | `.venv/src/wdnapps_video_analyzer` | `origin` | editable 安装，视频卡片插件 |
@@ -6688,11 +6687,11 @@ deps + native lib vendoring.
 | wdndds | `.venv/src/wdndds` | `origin` | editable 安装，DDS/RPC |
 | wdnhid | `.venv/src/wdnhid` | **`rk`** | editable 安装，USB Gadget HID |
 
-根目录的 `vrepo`（纯标准库、单文件、可执行）把这 10 个仓当**一个 manifest**
+根目录的 `vrepo`（纯标准库、单文件、可执行）把这 9 个仓当**一个 manifest**
 统筹，避免「逐个 cd 进去手工来一遍」：
 
 ```bash
-./vrepo status            # 一屏看清 10 个仓的状态（最常用）
+./vrepo status            # 一屏看清 9 个仓的状态（最常用）
 ./vrepo status --fetch    # 先刷新远端跟踪引用再看
 ./vrepo sync -j 4         # 并行 fetch + ff-only 前进
 ./vrepo sync --reinstall  # 顺带重装 HEAD 变动 / 版本漂移的 editable 包
