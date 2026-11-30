@@ -22,10 +22,10 @@
   "frontend": {
     "template": "/static/apps/digital-human/template.html",
     "js": [
-      "/static/apps/digital-human/app.js?v=29"
+      "/static/apps/digital-human/app.js?v=30"
     ],
     "css": [
-      "/static/apps/digital-human/app.css?v=11"
+      "/static/apps/digital-human/app.css?v=12"
     ]
   },
   "demo_guard": {

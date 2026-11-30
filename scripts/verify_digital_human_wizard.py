@@ -281,12 +281,33 @@ def main() -> int:
                       value: o.value, text: o.textContent, disabled: o.disabled,
                     })) : null;
                   };
+                  // 形象网格（缩略图选择器）—— 向导里要能**看见**形象
+                  const grid = root ? root.querySelector('.dh-wiz-avatar-grid') : null;
+                  const items = grid
+                    ? Array.from(grid.querySelectorAll('.dh-avatar-item')) : [];
+                  const sel = root ? root.querySelector(
+                    '[data-field-id="dh-avatar"]') : null;
                   return {
                     title: title ? title.trim() : null,
                     avatar: opts('dh-avatar'),
                     voice: opts('dh-voice'),
                     language: opts('dh-language'),
                     stride: opts('dh-stride'),
+                    grid: {
+                      present: !!grid,
+                      items: items.length,
+                      withImg: items.filter(i => {
+                        const im = i.querySelector('img');
+                        return !!(im && im.getAttribute('src'));
+                      }).length,
+                      active: items.filter(i =>
+                        i.classList.contains('is-active')).length,
+                      unready: items.filter(i =>
+                        i.classList.contains('is-unready')).length,
+                    },
+                    selectHidden: sel
+                      ? sel.classList.contains('dh-wiz-hidden') : null,
+                    selectValue: sel ? sel.value : null,
                   };
                 }"""
             )
@@ -308,19 +329,46 @@ def main() -> int:
         check(st2["avatar"] is not None and len(st2["avatar"]) > 0,
               "E：形象下拉被卡片灌上了运行时选项（wizard.json 是空的）",
               json.dumps(st2["avatar"], ensure_ascii=False)[:200])
+        # 形象网格（缩略图）—— 光有下拉看不见形象长什么样
+        print("    形象网格 =", json.dumps(st2["grid"], ensure_ascii=False))
+        check(st2["grid"]["present"] is True,
+              "E：形象步有一块缩略图网格", json.dumps(st2["grid"], ensure_ascii=False))
+        check(st2["grid"]["items"] > 0,
+              "E：网格里有形象", json.dumps(st2["grid"], ensure_ascii=False))
+        check(st2["grid"]["withImg"] == st2["grid"]["items"],
+              "E：每个形象都带预览图",
+              json.dumps(st2["grid"], ensure_ascii=False))
+        check(st2["grid"]["active"] == 1,
+              "E：当前形象在网格里高亮",
+              json.dumps(st2["grid"], ensure_ascii=False))
+        check(st2["selectHidden"] is True,
+              "E：文字下拉藏起来了（值仍由框架从它取）",
+              str(st2["selectHidden"]))
+        # 点缩略图 = 选中（用户实际走的路）
         picked_avatar = page.evaluate(
             """() => {
-              const s = document.querySelector(
+              const grid = document.querySelector(
+                '#wd-wizard-root-digital-human .dh-wiz-avatar-grid');
+              if (!grid) return null;
+              const btn = Array.from(grid.querySelectorAll('.dh-avatar-item'))
+                .find(b => !b.disabled && !b.classList.contains('is-active'));
+              if (!btn) return null;
+              btn.click();
+              const sel = document.querySelector(
                 '#wd-wizard-root-digital-human [data-field-id="dh-avatar"]');
-              if (!s) return null;
-              const ok = Array.from(s.options).find(o => !o.disabled && o.value);
-              if (!ok) return null;
-              s.value = ok.value;
-              s.dispatchEvent(new Event('change', {bubbles: true}));
-              return ok.value;
+              return {
+                label: btn.querySelector('.dh-avatar-label').textContent,
+                selValue: sel ? sel.value : null,
+                active: grid.querySelectorAll('.dh-avatar-item.is-active').length,
+              };
             }"""
         )
-        print("    选中形象 =", picked_avatar)
+        print("    点缩略图 =", json.dumps(picked_avatar, ensure_ascii=False))
+        check(picked_avatar is not None and picked_avatar["selValue"],
+              "E：点缩略图把值写回了下拉", str(picked_avatar))
+        check(picked_avatar is not None and picked_avatar["active"] == 1,
+              "E：点完只有一个高亮", str(picked_avatar))
+        picked_avatar = picked_avatar["selValue"] if picked_avatar else None
         page.wait_for_timeout(400)
 
         # 第 3 步：音色 / 语种

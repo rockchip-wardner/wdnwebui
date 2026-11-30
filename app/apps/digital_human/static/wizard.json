@@ -12,7 +12,7 @@
       "title": "选择形象",
       "kind": "form",
       "fields": [
-        { "id": "dh-avatar", "ui_key": "avatar", "label": "数字人形象", "type": "select", "options": [] }
+        { "id": "dh-avatar", "ui_key": "avatar", "label": "数字人形象（点缩略图选择）", "summary_label": "数字人形象", "type": "select", "options": [] }
       ]
     },
     {

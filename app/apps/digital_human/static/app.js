@@ -1320,6 +1320,71 @@
     sel.value = (ok[0] && ok[0].value) || "";
   }
 
+  // 形象选择：向导里要能**看见**形象 —— 光一个下拉只有一串机器码（P1-64…），
+  // 谁也分不清哪个是自己要的。
+  //
+  // ⇒ 下拉**藏起来**（框架照旧从它取值、照旧记下选项文字给完成页摘要），
+  // 旁边摆一整块缩略图网格：点一下就选中，值写回下拉并派发 change。
+  function renderWizardAvatarGrid(sel) {
+    const wrap = sel.parentNode;
+    if (!wrap) return;
+    let grid = wrap.querySelector(".dh-wiz-avatar-grid");
+    if (!grid) {
+      grid = document.createElement("div");
+      grid.className = "dh-wiz-avatar-grid";
+      wrap.appendChild(grid);
+    }
+    grid.innerHTML = "";
+    if (!state.avatars.length) {
+      // 没有形象 → 下拉留着（虽然也是空的），网格里给一句能照做的提示
+      sel.classList.remove("dh-wiz-hidden");
+      const empty = document.createElement("div");
+      empty.className = "dh-avatar-empty";
+      empty.textContent =
+        "本机还没有形象 —— 走完向导后到功能页点「形象库」下载一个（12~27 MB）";
+      grid.appendChild(empty);
+      return;
+    }
+    sel.classList.add("dh-wiz-hidden");
+    state.avatars.forEach((a) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dh-avatar-item";
+      if (a.id === sel.value) btn.classList.add("is-active");
+      // decoder 只有 NPU 一条路 —— 没转出 net_decode.rknn 的形象用不了
+      if (a.npu_ready === false) {
+        btn.classList.add("is-unready");
+        btn.disabled = true;
+        btn.title = a.name + "：缺少 NPU decoder 模型（需先在 119 上转换）";
+      } else {
+        btn.title = a.name + (a.collection ? "（" + a.collection + "）" : "");
+      }
+      const img = document.createElement("img");
+      img.className = "dh-avatar-thumb";
+      img.loading = "lazy";
+      img.alt = a.name;
+      if (a.has_preview) img.src = a.preview || avatarPreviewUrl(a.id);
+      else img.classList.add("dh-avatar-thumb-blank");
+      const label = document.createElement("span");
+      label.className = "dh-avatar-label";
+      label.textContent = a.name;
+      btn.appendChild(img);
+      btn.appendChild(label);
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        sel.value = a.id;
+        // 派发 change ⇒ 框架的 _bindFieldLive → _captureValues 记下这个值
+        // （完成页摘要靠它记选项文字，否则摘要里是一串机器码）
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        wizardState.avatar = a.id;
+        grid.querySelectorAll(".dh-avatar-item").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+      });
+      grid.appendChild(btn);
+    });
+  }
+
   function wizardAvatarItems() {
     return state.avatars.map((a) => ({
       value: a.id,
@@ -1356,6 +1421,7 @@
     if (avatarSel) {
       fillWizardSelect(avatarSel, wizardAvatarItems(),
                        wizardState.avatar || state.avatarId);
+      renderWizardAvatarGrid(avatarSel);
     }
     if (voiceSel) {
       fillWizardSelect(voiceSel, wizardVoiceItems(),
