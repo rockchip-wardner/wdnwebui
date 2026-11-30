@@ -176,7 +176,55 @@ def _ph_at(samples, wall: float):
     return best
 
 
+def _feature_gone() -> bool:
+    """这个脚本要测的功能**已经被产品删掉了** ⇒ 返回 True 表示该跳过。
+
+    ⚠️⚠️ **为什么要有这个守卫**（2026-11-30 查到）——
+    本脚本测的是「**含音轨的视频**的同传跟字幕节奏」，但 **2026-11-26/27
+    用户明确要求**：文件类来源（音频文件 / 含音轨的视频）**不做同传**，
+    改做「配音导出」⇒
+      * 前端 `_syncSourceUi()`：文件类来源 ⇒ **隐藏同传块**
+        （`app.js`：`interpBlock.classList.toggle("hidden", this._isFileSource())`）；
+      * 后端 `POST /interp/start` 对 `source in ("file","video")` **直接 400**
+        （`cards/qwen3_asr/api.py`：「文件类来源不做同传，请用「配音导出」」）。
+
+    ⇒ 本脚本选完「视频」来源后，**同传按钮整个不在页面上** ⇒ Playwright
+    `page.click("#asr-interp-start")` 报 `element is not visible`（30 s 超时）。
+
+    ⚠️ **这是既有死脚本，不是新引入的回归**：
+    后端那个 400 是插件仓 `43c2c0d`（2026-11-27，"add the dub export pipeline"）
+    加的 ⇒ 本脚本从那天起就一直红着，只是平时没被跑。
+    ⇒ 别把它当成「产品缺陷」去查前端，也别为了让它绿而**把同传从文件来源
+    加回来**（那是用户明确不要的）。
+
+    ⇒ 判据走**后端**：真去 POST 一次同传，拿到 400 ⇒ 确认功能已被删除 ⇒ 跳过。
+    """
+    try:
+        req = urllib.request.Request(
+            f"{BASE}/api/qwen3-asr/interp/start",
+            data=json.dumps({"source": "video", "path": VIDEO}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+            return False
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            return True
+        return False
+    except Exception:  # noqa: BLE001
+        # 端点连不上 ⇒ 不是「功能被删」⇒ 照常跑，让它自己报真正的错。
+        return False
+
+
 def main() -> int:
+    if _feature_gone():
+        print("\033[33mSKIP\033[0m 同传 + 文件/视频来源的功能已于 2026-11-27 "
+              "按用户要求移除（后端直接 400）⇒ 本脚本不再适用。")
+        return 0
+
     errors: list[str] = []
     settle()
 
