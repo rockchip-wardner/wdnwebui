@@ -74,7 +74,7 @@ from active_app_guard import (  # noqa: E402
 
 from wdnapps_audio_chat.cards.qwen3_asr.service import (  # noqa: E402
     _AsrManager,
-    _split_sub_lines,
+    _split_sub_sentences,
     _split_sub_words,
 )
 
@@ -116,7 +116,30 @@ def section(title: str) -> None:
 #: 「带引号」「数字」「日文」「韩文」「短句」「没有 chunk 时间戳」。
 CASES = [
     {
-        "name": "用户报的那句（《圆桌派》）",
+        "name": "用户报的那句（切在「什|么」中间）",
+        "text": "所以让我每次要问你们一个问题：你这一年来有什么新的见地？OK。",
+        "dur": 9.0,
+    },
+    {
+        "name": "全角标点成词（句末不再被吞）",
+        "text": "财富黑卡。OK，所以人蚂蚁财富黑卡给咱们嘉宾有个呃要求。"
+                "我觉得这要求挺好的，因为人家是富有见地，所见不同嘛。",
+        "dur": 12.0,
+    },
+    {
+        "name": "收尾引号跟着走（「。”」不拆两行）",
+        "text": "他说：“这个方案（其实挺好的）我觉得可以试试看。”然后就走了。",
+        "dur": 7.0,
+    },
+    {
+        "name": "超长句：宁可超宽也不把句号甩下去",
+        "text": "这是一句非常非常长的话，长到四十二列都装不下，"
+                "所以它只能超出宽度，但是句末的标点必须留在这一行里面，"
+                "不能单独甩到下一行去变成一行只有一个句号。",
+        "dur": 16.0,
+    },
+    {
+        "name": "用户报的那句（圆桌派版本）",
         "text": "比如说，为了像德国人喜欢说的时代精神呢，总有一个时代精神嘛，"
                 "快短浓缩，那是一定的。",
         "dur": 9.0,
@@ -286,19 +309,21 @@ def _frontend_lines(page, cases) -> list:
 # 后端（Python）
 # --------------------------------------------------------------------------- #
 def _backend_lines(text: str, anchors: list) -> list:
+    """后端切的**行** —— 先切句、句内折行（与前端 ``_epochLines`` 同口径）。"""
     mgr = _AsrManager()
     mgr._tr_epoch_rounds = [{"hyp": text[:n], "end": t} for (n, t) in anchors]
     mgr._tr_time_cache = []
     mgr._tr_time_key = None
-    lines = _split_sub_lines(text, mgr._tr_time_at)
+    sents = _split_sub_sentences(text, mgr._tr_time_at)
     out = []
-    for ln in lines:
-        out.append({
-            "text": ln["text"],
-            "words": [w["text"] for w in _split_sub_words(ln["text"])],
-            "start": ln["start"],
-            "end": ln["end"],
-        })
+    for sent in sents:
+        for ln in sent["lines"]:
+            out.append({
+                "text": ln["text"],
+                "words": [w["text"] for w in _split_sub_words(ln["text"])],
+                "start": ln["start"],
+                "end": ln["end"],
+            })
     return out
 
 
@@ -341,17 +366,19 @@ def part_a() -> None:
     prov = (HOST / "npu_provider.py").read_text(encoding="utf-8")
     mgr = (HOST / "npu_manager.py").read_text(encoding="utf-8")
 
-    check("导出用的是「后端切行」模式（不是句级）",
-          'tr_mode="backend_line"' in dub and 'tr_mode="sentence"' not in dub,
-          "dub.py 里没有 tr_mode=\"backend_line\"")
-    check("句级模式没被留在导出链路上",
+    check("导出用的是「后端切句」模式（翻译 / 配音的单位 = 句）",
+          'tr_mode="backend_sentence"' in dub and 'tr_mode="sentence"' not in dub,
+          "dub.py 里没有 tr_mode=\"backend_sentence\"")
+    check("流式句级模式没被留在导出链路上",
           "tr_mode=\"sentence\"" not in dub)
-    check("服务把「后端切行」标进了翻译上下文",
-          '"backend_lines": tr_mode == "backend_line"' in svc)
-    check("「后端切行」模式下**不**再走句级切句",
-          "if not (self._tr_ctx or {}).get(\"backend_lines\"):" in svc)
-    check("段尾统一切行（``_emit_backend_lines``）",
-          "def _emit_backend_lines(self)" in svc)
+    check("服务把「后端切句」标进了翻译上下文",
+          '"backend_sentences": tr_mode == "backend_sentence"' in svc)
+    check("「后端切句」模式下**不**再走流式切句",
+          "if not (self._tr_ctx or {}).get(\"backend_sentences\"):" in svc)
+    check("段尾统一切句（``_emit_backend_sentences``）",
+          "def _emit_backend_sentences(self)" in svc)
+    check("后端有「整段切句」（句 = 翻译 / 配音单元）",
+          "def _split_sub_sentences(" in svc)
     check("慢档兜底在翻译层（``_slow_retry``）",
           "def _slow_retry(self" in tr)
     check("慢档兜底只给**自带目标语言**的那一批（导出）",
@@ -424,7 +451,7 @@ def part_b() -> None:
         _SUB_SOFT_END_RE,
     )
     probes = list(".,!?;:\"'()[]{}") + list("。！？，；、：") + list("”’)]】」』") \
-        + list("abc0123 ") + list("你好世界")
+        + list("abc0123 ") + list("你好世界") + list("？！…—") + list("％＃１")
     hard_js = set(ch for ch in probes if re.search(js_hard, ch))
     soft_js = set(ch for ch in probes if re.search(js_soft, ch))
     hard_py = set(ch for ch in probes if _SUB_HARD_END_RE.search(ch))
