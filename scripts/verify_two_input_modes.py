@@ -79,8 +79,10 @@ def part_a() -> None:
     py = open(interp_py, "r", encoding="utf-8").read()
 
     # ---- 前端：来源 → 同传源三态 ----
-    check("前端：板载麦/浏览器麦 → 同传源 live",
-          'if (src === "board" || src === "browser") return "live";' in js,
+    # ⚠️ **2026-11-29 改**：卡上**没有「板载麦克风」了**（用户要求删掉，
+    # 2026-11-28 那轮）⇒ 麦克风只剩「浏览器麦克风」一种 ⇒ 断言跟着改。
+    check("前端：浏览器麦 → 同传源 live",
+          'if (src === "browser") return "live";' in js,
           "麦克风应映射成 live")
     # ---- 前端：文件类来源 ⇒ **配音导出**，不做同传（2026-11-26）----
     check("前端：文件类来源藏起同传块",
@@ -101,18 +103,20 @@ def part_a() -> None:
     check("前端：麦克风来源自动开同传",
           "_autoStartInterpForMic" in js and
           "await this._autoStartInterpForMic();" in js)
-    check("前端：自动开同传只对麦克风两类生效",
-          'if (src !== "board" && src !== "browser") return;' in js)
+    check("前端：自动开同传只对麦克风生效",
+          'if (src !== "browser") return;' in js)
     check("前端：浏览器麦启动后自动开同传",
           "await this._liveOpenMic();" in js and
           "await this._autoStartInterpForMic();" in js)
-    check("前端：板载麦启动后自动开同传",
-          "this._boardState = d;" in js and
-          "await this._autoStartInterpForMic();" in js)
+    # ⚠️ **板载麦克风已删**（2026-11-28）⇒ 这条断言反过来守：
+    # 前端**不能**再有板载麦的任何残留（谁把它加回来，这里会红）。
+    check("前端：**没有板载麦的残留**（2026-11-28 删掉）",
+          '"board"' not in js and "_boardState" not in js,
+          "板载麦的代码还在")
 
     # ---- 前端：麦克风下不再空转前端驱动的行级翻译 ----
     check("前端：麦克风不走前端驱动的行级翻译",
-          'if (src === "board" || src === "browser") return;' in js)
+          'if (src === "browser") return;' in js)
 
     # ---- 后端：预合成模式按来源开 ----
     check("后端：预合成只对 file/video 开",

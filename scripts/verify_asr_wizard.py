@@ -1916,7 +1916,28 @@ def verify_sources(page, shot_dir: Path) -> None:
         # 用 90 秒的样本（行数够多 → 框真的能滚起来；15 秒的样本只有 7 行，
         # 装不满，测不了滚动）。
         print("\n--- U18 文字显示框 = 字幕同款转写框 ---")
-        long_mp4 = Path("/tmp/asr_ref/asr_long_90s.mp4")
+        # ⚠️⚠️ **素材必须是「真实语音」**（2026-11-29 改）。
+        #
+        # 原来的素材是 ``/tmp/asr_ref/asr_long_90s.mp4`` = **90 秒重复音频**
+        # ⇒ ASR 那边会触发 ``epoch rotation(reason=repeat)`` ⇒ **时间轴上有洞**
+        # ⇒ 播放头（视频暂停在 0 s，而第一条字幕行从 ~1.06 s 才开始）落在
+        # **洞里** ⇒ 「当前行」判据（2026-11-24 改的：洞里 ⇒ 没有当前行）
+        # ⇒ **U18「当前行被标出」必然红** ⇒ **假失败**（产品行为是对的）。
+        #
+        # ⇒ 现在用**真实人声**（``/userdata/assets/uploads/asr_degen_clip.wav``
+        # 截前 90 s）⇒ 时间轴连续 ⇒ 断言有意义。
+        long_mp4 = Path("/tmp/asr_ref/asr_speech_90s.mp4")
+        if not long_mp4.is_file():
+            # 素材不在 ⇒ 现造（真实人声，90 秒）
+            try:
+                subprocess.run(
+                    [sys.executable,
+                     os.path.join(_SCRIPT_DIR, "make_asr_ref_video.py"),
+                     "--src", "/userdata/assets/uploads/asr_degen_clip.wav",
+                     "--dst", str(long_mp4), "--seconds", "90"],
+                    check=False, capture_output=True, timeout=300)
+            except Exception as exc:  # noqa: BLE001
+                print("  造素材失败:", exc)
         tmp_long = "/userdata/assets/uploads/_asr_transcript_test.mp4"
         have_long = False
         if long_mp4.is_file():
@@ -1926,7 +1947,7 @@ def verify_sources(page, shot_dir: Path) -> None:
             except OSError:
                 have_long = False
         if not have_long:
-            print("  [SKIP] 缺 /tmp/asr_ref/asr_long_90s.mp4（U18 跳过）")
+            print("  [SKIP] 缺 /tmp/asr_ref/asr_speech_90s.mp4（U18 跳过）")
         else:
             try:
                 page.click('#asr-source-tabs .asr-source-tab[data-source=video]')
@@ -1944,7 +1965,24 @@ def verify_sources(page, shot_dir: Path) -> None:
                 except Exception:
                     pass
                 page.wait_for_timeout(1500)
-                # 暂停 → 「当前行」与「DOM 里渲染的行」是同一个时刻
+                # ⚠️⚠️ **播放头必须停在「时间轴中间」**（2026-11-29 改）。
+                #
+                # 原来这里只是 ``pause()`` ⇒ 播放头停在**视频当前所在的位置**
+                # —— 而视频**可能压根没播过**（播放头 = 0）⇒ 而第一条字幕行
+                # 从 ~1.06 s 才开始 ⇒ 播放头落在**所有行之前** ⇒
+                # 「当前行」判据（2026-11-24 改的：区间包含播放头）⇒
+                # **没有当前行** ⇒ 「当前行被标出、当前正在说的词高亮」
+                # 必然红 ⇒ **假失败**（上一轮日志里同样是红的：curIdx=11）。
+                #
+                # ⇒ 现在显式把播放头**放到时间轴中间**再暂停 ⇒ 断言有意义。
+                #   30 s 落在 90 秒素材的中间 ⇒ 一定在已识别区间里 ⇒
+                #   不会触发「重开识别」（``_subCovered`` 为真）。
+                page.evaluate(
+                    """() => {
+                        const v = document.getElementById('asr-video');
+                        if (v) { v.pause(); v.currentTime = 30; }
+                    }""")
+                page.wait_for_timeout(1200)
                 page.evaluate(
                     "() => { document.getElementById('asr-video').pause(); }")
                 page.wait_for_timeout(400)

@@ -92,8 +92,11 @@ def _to_s16_mono(raw: bytes) -> bytes:
     raise RuntimeError("暂不支持 {} 字节每采样".format(w.sample_width))
 
 
-def build(src: Path, dst: Path) -> int:
-    """把 ``src`` 的音轨塞进一个黑帧视频里。"""
+def build(src: Path, dst: Path, seconds: float = 0.0) -> int:
+    """把 ``src`` 的音轨塞进一个黑帧视频里。
+
+    ``seconds`` > 0 ⇒ 只取前这么多秒。
+    """
     import av  # noqa: PLC0415
     import numpy as np  # noqa: PLC0415
 
@@ -101,6 +104,8 @@ def build(src: Path, dst: Path) -> int:
         rate = w.getframerate()
     s16 = _to_s16_mono(src.read_bytes())
     samples = np.frombuffer(s16, dtype="<i2").reshape(1, -1)
+    if seconds and seconds > 0:
+        samples = samples[:, : int(rate * seconds)]
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     out = av.open(str(dst), mode="w")
@@ -145,13 +150,15 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default=SRC)
     ap.add_argument("--dst", default=DST)
+    ap.add_argument("--seconds", type=float, default=0.0,
+                    help="只取前 N 秒（0 = 整段）")
     args = ap.parse_args(argv)
     src = Path(args.src)
     if not src.is_file():
         print("找不到源音频: {}".format(src), file=sys.stderr)
         return 1
     dst = Path(args.dst)
-    size = build(src, dst)
+    size = build(src, dst, seconds=args.seconds)
     print("wrote {} ({} bytes)".format(dst, size))
     return 0
 
