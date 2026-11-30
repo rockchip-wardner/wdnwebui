@@ -73,7 +73,7 @@ def main() -> int:
 
     api("POST", "/api/qwen3-asr/interp/start",
         {"mode": "steady", "gate": "follow", "target_lang": "zh-CN",
-         "volume": 0.5, "source": "file"})
+         "volume": 0.01, "source": "file"})
     time.sleep(0.5)
 
     t0 = time.monotonic()

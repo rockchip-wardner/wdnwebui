@@ -48,7 +48,7 @@ def main() -> int:
     print(f"=== 文件源 + 稳档 + gate={gate} ===")
     api("POST", "/api/qwen3-asr/interp/start",
         {"mode": "steady", "gate": gate, "target_lang": "zh-CN",
-         "volume": 0.05, "source": "file"})
+         "volume": 0.01, "source": "file"})
     time.sleep(0.5)
     t0 = time.monotonic()
     api("POST", "/api/qwen3-asr/transcribe", payload=None) if False else None

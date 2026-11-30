@@ -16,7 +16,8 @@
    进程内做（见下面「为什么走 HTTP」）⇒ 脚本跑的时候**别同时在用同传**
    （会互相插队）。
 ⚠️ **会真的出声**（``play_to=queue`` ⇒ PCM 进队列 ⇒ 队列的播放器照样写
-   aplay）⇒ 音量按规矩用 **5%**（``volume=0.05``）。
+   aplay）⇒ 音量按规矩用 **1%**（``volume=0.01``，2026-11-30 用户定案：
+   **所有板载播放一律 1%**）。
 
 跑之前要满足：**TTS 模型在跑**。
 
@@ -109,7 +110,7 @@ def main() -> int:
     code, res = post("/api/tts/queue/submit", {
         "text": text,
         "language": "chinese",
-        "volume": 0.05,
+        "volume": 0.01,
         "play_to": "queue",
         "cache_key": key,
         "src_start_sec": 12.34,
@@ -144,7 +145,7 @@ def main() -> int:
     code, res2 = post("/api/tts/queue/submit", {
         "text": text,
         "language": "chinese",
-        "volume": 0.05,
+        "volume": 0.01,
         "play_to": "queue",
         "cache_key": key,
         "src_start_sec": 12.34,
@@ -169,7 +170,7 @@ def main() -> int:
     code, res3 = post("/api/tts/queue/submit", {
         "text": "这是另一句，不应该命中上一句的缓存。",
         "language": "chinese",
-        "volume": 0.05,
+        "volume": 0.01,
         "play_to": "queue",
         "cache_key": key + "-other",
         "src_start_sec": 99.99,

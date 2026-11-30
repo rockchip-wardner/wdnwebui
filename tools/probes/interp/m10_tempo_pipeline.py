@@ -53,7 +53,7 @@ def play(tempo: float, src_sec: float) -> tuple[float, str]:
     """走 TTS 卡真正的 ``AplayWriter`` 播一段正弦，返回（耗时秒, 板载参数）。"""
     from wdnapps_audio_chat.cards.tts.service import AplayWriter
 
-    w = AplayWriter(volume=0.05, device="plughw:1,0", tempo=tempo)
+    w = AplayWriter(volume=0.01, device="plughw:1,0", tempo=tempo)
     n = int(RATE * src_sec)
     t = np.arange(n, dtype=np.float32) / RATE
     audio = (0.3 * np.sin(2 * np.pi * TONE_HZ * t)).astype(np.float32)

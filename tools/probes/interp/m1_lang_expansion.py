@@ -151,7 +151,7 @@ def run_asr(s: requests.Session, audio: str) -> list:
 def tts_audio_sec(s: requests.Session, text: str, language: str) -> float:
     """合成一句，返回音频时长（秒）。"""
     r = s.post(BASE + "/api/tts/start",
-               json={"text": text, "language": language, "volume": 0.02,
+               json={"text": text, "language": language, "volume": 0.01,
                      "play_to": "device"},
                timeout=60)
     if r.status_code != 200:

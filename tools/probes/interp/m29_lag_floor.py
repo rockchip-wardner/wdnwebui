@@ -164,7 +164,7 @@ def _baseline() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gate", default="follow", choices=["now", "follow"])
-    ap.add_argument("--volume", type=float, default=0.03,
+    ap.add_argument("--volume", type=float, default=0.01,
                     help="振幅倍率（自测要小声；默认 0.03）")
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--repeat", type=int, default=1,

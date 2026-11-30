@@ -94,9 +94,11 @@ def main() -> int:
           f"样例 {items[:2]}")
 
     # ---- start ---------------------------------------------------- #
+    # ⚠️ **音量一律 1%**（2026-11-30 用户定案）—— 这些端点会把译文
+    # **送到板载扬声器**（aplay）⇒ 回归在板子旁边跑时不能吵到人。
     st, data = api("POST", "/api/qwen3-asr/interp/start",
                    {"mode": "fast", "gate": "now", "target_lang": "zh-CN",
-                    "speaker": "news_female", "volume": 0.1,
+                    "speaker": "news_female", "volume": 0.01,
                     "source": "live"})
     check("POST /interp/start ⇒ 200", st == 200, f"得到 {st} {data}")
     check("start 返回 ok", data.get("ok") is True, f"得到 {data}")
@@ -115,7 +117,7 @@ def main() -> int:
     st, data = api("POST", "/api/qwen3-asr/interp/settings",
                    {"mode": "steady", "gate": "follow",
                     "target_lang": "en", "speaker": "male_announcer",
-                    "volume": 0.2})
+                    "volume": 0.01})
     check("POST /interp/settings ⇒ 200", st == 200, f"得到 {st}")
     check("settings 改档位生效", data.get("mode") == "steady", f"得到 {data}")
     check("settings 改播放时机生效", data.get("gate") == "follow",
@@ -166,7 +168,7 @@ def main() -> int:
 
     st, data = api("POST", "/api/tts/queue/submit",
                    {"text": "今天天气很好", "language": "chinese",
-                    "volume": 0.02, "tempo": 1.0})
+                    "volume": 0.01, "tempo": 1.0})
     check("POST /tts/queue/submit ⇒ 200", st == 200, f"得到 {st} {data}")
     check("submit 返回 seq", "seq" in data, f"得到 {data}")
 

@@ -123,7 +123,7 @@ def main() -> int:
     time.sleep(0.5)
     st = _req("/api/qwen3-asr/interp/start",
               {"mode": "steady", "gate": args.gate, "target_lang": "zh-CN",
-               "volume": 0.5, "source": "file"})
+               "volume": 0.01, "source": "file"})
     print("== 起同传（gate=%s）==" % args.gate)
     print("   interp:", {k: st.get(k) for k in
                          ("running", "mt_ready", "tts_local_ready", "tempo")})

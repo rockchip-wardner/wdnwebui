@@ -153,7 +153,7 @@ def main() -> int:
     print("== 灌 %d 句 ==" % len(sents))
     t0 = time.time()
     for s in sents:
-        r = _req("/api/tts/queue/submit", {"text": s, "volume": 0.5})
+        r = _req("/api/tts/queue/submit", {"text": s, "volume": 0.01})
         print("   seq=%s est=%.2fs %s" % (r.get("seq"), float(r.get("est_audio_sec") or 0),
                                          s[:18]))
     # 等队列播完

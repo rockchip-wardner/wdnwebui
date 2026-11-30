@@ -73,7 +73,7 @@ def main() -> int:
     t0 = time.monotonic()
     api("POST", "/api/tts/queue/submit",
         {"text": SENTENCES[0], "language": "chinese",
-         "ref_speaker": ref, "volume": 0.05})
+         "ref_speaker": ref, "volume": 0.01})
     # 等它开始播（= 合成完了）
     synth = None
     deadline = time.time() + 120
@@ -97,7 +97,7 @@ def main() -> int:
     for s in SENTENCES:
         r = api("POST", "/api/tts/queue/submit",
                 {"text": s, "language": "chinese",
-                 "ref_speaker": ref, "volume": 0.05})
+                 "ref_speaker": ref, "volume": 0.01})
         est_total += float(r.get("est_audio_sec") or 0)
     wait_idle()
     batch = time.monotonic() - t0
