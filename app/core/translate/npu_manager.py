@@ -280,6 +280,25 @@ class NpuTranslateInstances:
         return self._provider().translate_one_fast(text, src, tgt,
                                                    session=session)
 
+    def translate_sentence_slow(self, text: str, source: str, target: str,
+                                *, force: bool = False) -> tuple:
+        """**慢档**翻一句 —— **离线**路径用（配音导出）。
+
+        与 :meth:`translate_sentence`（快档，最多 2 条措辞）的差别：
+
+        * 措辞更多（**5 条**）⇒ 快档没中的句子还有机会
+          （实测：模型复读原文时，换措辞往往就中了）；
+        * ``force=True`` ⇒ **跳过负缓存**（300 s）—— 负缓存是给流式场景
+          用的；离线只跑一遍 ⇒ 宁可多试一次。
+
+        ⚠️ **别在流式场景用这个** —— 每句多试 3 次推理 ⇒ 字幕滞后变大。
+        """
+        src, tgt = self.resolve_languages(source, target)
+        session = self.pick_session()
+        return self._provider().translate_one_slow(text, src, tgt,
+                                                    session=session,
+                                                    force=force)
+
     def _provider(self):
         """本管理器专用的 provider 实例（**不复用**界面翻译那个）。
 

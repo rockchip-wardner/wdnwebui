@@ -894,10 +894,15 @@ class NpuTranslateProvider(TranslationProvider):
         return out
 
     def _translate_one(self, text: str, source: str, target: str,
-                       session: Any = None) -> Tuple[str, Dict[str, float]]:
+                       session: Any = None, *,
+                       force: bool = False) -> Tuple[str, Dict[str, float]]:
         """翻一条，按实测成功率顺序试措辞，用文种校验挑真正翻出来的那个。
 
         ``session`` 不传就现取一个（单实例路径）。
+
+        ``force=True`` ⇒ **跳过负缓存**（:meth:`_is_known_bad`）——
+        负缓存是给「流式场景别把算力烧在同一句上」用的；**离线**路径
+        （配音导出）宁可多试一次。
 
         返回 ``(译文, 本条累计的推理性能表)``。
 
@@ -922,7 +927,7 @@ class NpuTranslateProvider(TranslationProvider):
         self._check_pair(source, target)
 
         key = (source, target, text)
-        if self._is_known_bad(key):
+        if not force and self._is_known_bad(key):
             # 刚才就试过了 —— 不再白烧 5 次推理
             raise NpuQualityError(
                 f"NPU 这条最近翻不出来（{text[:24]!r}），跳过重试"
@@ -982,6 +987,28 @@ class NpuTranslateProvider(TranslationProvider):
                                        ntgt=ntgt, text=text)
             )
         return attempts
+
+    def translate_one_slow(self, text: str, source: str, target: str,
+                           session: Any = None, *,
+                           force: bool = False
+                           ) -> Tuple[str, Dict[str, float]]:
+        """**慢档**：最多试 :meth:`_prompt_attempts` 的 **5 条措辞**。
+
+        与 :meth:`translate_one_fast`（快档，最多 2 条）的差别：
+
+        * **措辞更多**（5 条 vs 2 条）⇒ 快档两条都没中的句子还有机会
+          （实测：同一句口语长句，快档第 1 条复读，慢档第 3 条就翻对）；
+        * ``force=True`` ⇒ **跳过负缓存**（:meth:`_is_known_bad`）——
+          负缓存（300 s）是给「流式场景别把算力烧在同一句上」用的；
+          **离线**路径（配音导出）只跑一遍 ⇒ 宁可多试一次。
+
+        ⚠️ **什么时候用**：流式（同传 / 画面字幕）**不要**用 —— 每句多试
+        3 次推理 ⇒ 字幕滞后明显变大。离线路径（配音导出）用得起。
+
+        返回 ``(译文, 性能表)``；翻不出来照旧抛 :class:`NpuQualityError`。
+        """
+        return self._translate_one(text, source, target, session=session,
+                                   force=force)
 
     def translate_one_fast(self, text: str, source: str, target: str,
                            session: Any = None) -> Tuple[str, Dict[str, float]]:
