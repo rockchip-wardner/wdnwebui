@@ -1270,6 +1270,205 @@
   }
 
   // ------------------------------------------------------------------ //
+  // 向导（wizard）
+  //
+  // 数字人卡有向导：**第 1 页是运行环境检查** —— 嘴型模型（lite-avatar，
+  // 跑在板子自带的 RK3588 NPU 上）和语音合成模型（qwen3-tts）有没有加载。
+  // 没加载就在这一步一键开启，别等到「开始说话」才吃一句 503。
+  //
+  // 第 2/3 页选形象 / 音色 —— 这两个下拉的选项**运行时**才知道（形象来自
+  // 本地素材目录、音色来自 TTS 卡的接口），wizard.json 是静态的写不了
+  // ⇒ 卡片自己在 ``wizard:step-rendered`` 里填。
+  // ------------------------------------------------------------------ //
+  const wizardState = {
+    avatar: "",      // 向导里选的形象（跨步骤记忆）
+    voice: "",
+    language: "",
+  };
+
+  function wizardRoot() {
+    return document.getElementById("wd-wizard-root-digital-human");
+  }
+
+  function wizardField(fieldId) {
+    const root = wizardRoot();
+    return root ? root.querySelector('[data-field-id="' + fieldId + '"]') : null;
+  }
+
+  // 把一组 {value,label,disabled} 灌进向导的 select，并选中 current。
+  //
+  // ⚠️ 换步会重建整个 body ⇒ 新 select 是空的 ⇒ 「上次在向导里选的」
+  // 必须由 wizardState 记住，否则用户选的形象/音色会被无声地冲掉。
+  function fillWizardSelect(sel, items, current) {
+    if (!sel) return;
+    sel.innerHTML = "";
+    let picked = "";
+    items.forEach((it) => {
+      const o = document.createElement("option");
+      o.value = it.value;
+      o.textContent = it.label;
+      if (it.disabled) o.disabled = true;
+      sel.appendChild(o);
+      if (it.value === current && !it.disabled) picked = it.value;
+    });
+    if (picked) {
+      sel.value = picked;
+      return;
+    }
+    // 记着的那个已经不可用（形象被删了 / 缺 NPU decoder）⇒ 退回第一个能用的
+    const ok = items.filter((it) => !it.disabled);
+    sel.value = (ok[0] && ok[0].value) || "";
+  }
+
+  // 形象选择：向导里要能**看见**形象 —— 光一个下拉只有一串机器码（P1-64…），
+  // 谁也分不清哪个是自己要的。
+  //
+  // ⇒ 下拉**藏起来**（框架照旧从它取值、照旧记下选项文字给完成页摘要），
+  // 旁边摆一整块缩略图网格：点一下就选中，值写回下拉并派发 change。
+  function renderWizardAvatarGrid(sel) {
+    const wrap = sel.parentNode;
+    if (!wrap) return;
+    let grid = wrap.querySelector(".dh-wiz-avatar-grid");
+    if (!grid) {
+      grid = document.createElement("div");
+      grid.className = "dh-wiz-avatar-grid";
+      wrap.appendChild(grid);
+    }
+    grid.innerHTML = "";
+    if (!state.avatars.length) {
+      // 没有形象 → 下拉留着（虽然也是空的），网格里给一句能照做的提示
+      sel.classList.remove("dh-wiz-hidden");
+      const empty = document.createElement("div");
+      empty.className = "dh-avatar-empty";
+      empty.textContent =
+        "本机还没有形象 —— 走完向导后到功能页点「形象库」下载一个（12~27 MB）";
+      grid.appendChild(empty);
+      return;
+    }
+    sel.classList.add("dh-wiz-hidden");
+    state.avatars.forEach((a) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dh-avatar-item";
+      if (a.id === sel.value) btn.classList.add("is-active");
+      // decoder 只有 NPU 一条路 —— 没转出 net_decode.rknn 的形象用不了
+      if (a.npu_ready === false) {
+        btn.classList.add("is-unready");
+        btn.disabled = true;
+        btn.title = a.name + "：缺少 NPU decoder 模型（需先在 119 上转换）";
+      } else {
+        btn.title = a.name + (a.collection ? "（" + a.collection + "）" : "");
+      }
+      const img = document.createElement("img");
+      img.className = "dh-avatar-thumb";
+      img.loading = "lazy";
+      img.alt = a.name;
+      if (a.has_preview) img.src = a.preview || avatarPreviewUrl(a.id);
+      else img.classList.add("dh-avatar-thumb-blank");
+      const label = document.createElement("span");
+      label.className = "dh-avatar-label";
+      label.textContent = a.name;
+      btn.appendChild(img);
+      btn.appendChild(label);
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        sel.value = a.id;
+        // 派发 change ⇒ 框架的 _bindFieldLive → _captureValues 记下这个值
+        // （完成页摘要靠它记选项文字，否则摘要里是一串机器码）
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        wizardState.avatar = a.id;
+        grid.querySelectorAll(".dh-avatar-item").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function wizardAvatarItems() {
+    return state.avatars.map((a) => ({
+      value: a.id,
+      label: a.name + (a.npu_ready === false ? "（缺 NPU decoder，不可用）" : ""),
+      // decoder 只有 NPU 一条路 —— 没转出 net_decode.rknn 的形象用不了
+      disabled: a.npu_ready === false,
+    }));
+  }
+
+  function wizardVoiceItems() {
+    return state.voices.map((v) => ({
+      value: v.id,
+      label: VOICE_LABELS[v.id] || v.id,
+    }));
+  }
+
+  function wizardLanguageItems() {
+    return state.languages.map((l) => ({
+      value: l.id,
+      label: LANGUAGE_LABELS[l.id] || l.id,
+    }));
+  }
+
+  // 向导渲染完一步 → 把运行时选项灌进自己的字段。
+  async function onWizardStepRendered(appId) {
+    if (appId !== "digital-human") return;
+    const avatarSel = wizardField("dh-avatar");
+    const voiceSel = wizardField("dh-voice");
+    const langSel = wizardField("dh-language");
+    if (!avatarSel && !voiceSel && !langSel) return;
+    // 清单可能还没到（接口慢 / 卡片刚 init）→ 拉一次再灌
+    if (!state.avatars.length) await loadAvatars();
+    if (!state.voices.length) await loadVoices();
+    if (avatarSel) {
+      fillWizardSelect(avatarSel, wizardAvatarItems(),
+                       wizardState.avatar || state.avatarId);
+      renderWizardAvatarGrid(avatarSel);
+    }
+    if (voiceSel) {
+      fillWizardSelect(voiceSel, wizardVoiceItems(),
+                       wizardState.voice || state.voiceId);
+    }
+    if (langSel) {
+      fillWizardSelect(langSel, wizardLanguageItems(),
+                       wizardState.language
+                       || (el.language ? el.language.value : ""));
+    }
+  }
+
+  // 向导走完 → 把选好的形象 / 音色 / 语种 / 帧率应用到功能页。
+  async function applyWizardSnapshot(opts) {
+    const o = opts || {};
+    const result = { avatar: "", voice: "", language: "", stride: "" };
+    if (o.avatar && state.avatars.some((a) => a.id === o.avatar)) {
+      selectAvatar(o.avatar);
+      result.avatar = o.avatar;
+    }
+    if (o.voice) {
+      // 音色：写回功能页的下拉 —— speak() 就是从那个下拉读音色
+      const has = state.voices.some((v) => v.id === o.voice);
+      if (has && el.voice) {
+        el.voice.value = o.voice;
+        state.voiceId = el.voice.value || "";
+        storeValue(VOICE_STORE_KEY, state.voiceId);
+        updateVoicePreviewButton();
+        result.voice = state.voiceId;
+      }
+    }
+    if (o.language && el.language) {
+      const has = state.languages.some((l) => l.id === o.language);
+      if (has) {
+        el.language.value = o.language;
+        storeValue(LANGUAGE_STORE_KEY, el.language.value || "");
+        result.language = el.language.value;
+      }
+    }
+    if (o.stride && el.stride) {
+      el.stride.value = String(o.stride);
+      result.stride = el.stride.value;
+    }
+    return result;
+  }
+
+  // ------------------------------------------------------------------ //
   // 事件绑定
   // ------------------------------------------------------------------ //
   el.speakBtn.addEventListener("click", speak);
@@ -1336,6 +1535,23 @@
     refreshTtsState();
   });
 
+  // ---- 向导钩子 ------------------------------------------------------ //
+  // 框架渲染完一步 → 通知卡片：选项是运行时才有的，wizard.json 写不了。
+  window.addEventListener("wizard:step-rendered", (ev) => {
+    const d = ev && ev.detail;
+    onWizardStepRendered(d && d.appId).catch(() => {});
+  });
+  // 向导里改了形象 / 音色 / 语种 → 记住。换步会重建 body，select 会被清空，
+  // 没有这份记忆，用户在向导里选的会被无声地冲回功能页的值。
+  window.addEventListener("wizard:field-change", (ev) => {
+    const d = ev && ev.detail;
+    if (!d || d.appId !== "digital-human") return;
+    const v = d.values || {};
+    if (v["dh-avatar"]) wizardState.avatar = v["dh-avatar"];
+    if (v["dh-voice"]) wizardState.voice = v["dh-voice"];
+    if (v["dh-language"]) wizardState.language = v["dh-language"];
+  });
+
   refreshStatus();
   loadAvatars();
   loadVoices();
@@ -1353,6 +1569,8 @@
     synthesize: synthesize,
     loadVoices: loadVoices,
     refreshTtsState: refreshTtsState,
+    // 向导走完时由框架调用（见 WIZARD_DEV_GUIDE.md §5.1）
+    applyWizardSnapshot: applyWizardSnapshot,
     getState: () => ({
       job: state.job,
       playing: state.playing,

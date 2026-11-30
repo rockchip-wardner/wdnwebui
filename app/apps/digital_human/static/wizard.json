@@ -1,0 +1,37 @@
+{
+  "enabled": true,
+  "wizard_title": "数字人快速配置",
+  "swcap_to_model": {
+    "swcap_avatar_render": { "model_id": "lite-avatar" },
+    "swcap_text_to_speech": { "model_id": "qwen3-tts", "npu_index": 1 }
+  },
+  "steps": [
+    { "id": "env", "title": "运行环境检查", "kind": "env_check" },
+    {
+      "id": "avatar",
+      "title": "选择形象",
+      "kind": "form",
+      "fields": [
+        { "id": "dh-avatar", "ui_key": "avatar", "label": "数字人形象（点缩略图选择）", "summary_label": "数字人形象", "type": "select", "options": [] }
+      ]
+    },
+    {
+      "id": "voice",
+      "title": "选择音色",
+      "kind": "form",
+      "fields": [
+        { "id": "dh-voice", "ui_key": "voice", "label": "音色", "type": "select", "options": [] },
+        { "id": "dh-language", "ui_key": "language", "label": "语种", "type": "select", "options": [] },
+        {
+          "id": "dh-stride", "ui_key": "stride", "label": "输出帧率", "type": "select",
+          "options": [
+            { "value": "3", "label": "10 fps 流式（边合成边播）", "selected": true },
+            { "value": "2", "label": "15 fps 均衡" },
+            { "value": "1", "label": "30 fps 清晰" }
+          ]
+        }
+      ]
+    },
+    { "id": "finish", "title": "完成配置", "kind": "finish" }
+  ]
+}

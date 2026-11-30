@@ -2,14 +2,18 @@
   "id": "digital-human",
   "title": "数字人",
   "category": "chat",
-  "description": "语音驱动的 2D 数字人：嘴型参数模型和 decoder 都跑在 RK3588 内置 NPU 上，逐帧渲染出会说话的形象。",
+  "description": "RK3588端NPU运行的数字人，通过语音生成嘴型贴图渲染。",
   "version": "0.1.0",
-  "preview_video": "",
+  "preview_video": "/static/apps/digital-human/preview.mp4",
   "preview_image": "",
-  "software_capabilities": [],
+  "software_capabilities": [
+    "swcap_avatar_render",
+    "swcap_text_to_speech"
+  ],
   "hardware_capabilities": [
     "hwcap_audio_output"
   ],
+  "wizard_config": "wizard.json",
   "backend": {
     "module": "app.apps.digital_human",
     "register_api": "register_api",
@@ -18,10 +22,10 @@
   "frontend": {
     "template": "/static/apps/digital-human/template.html",
     "js": [
-      "/static/apps/digital-human/app.js?v=28"
+      "/static/apps/digital-human/app.js?v=30"
     ],
     "css": [
-      "/static/apps/digital-human/app.css?v=11"
+      "/static/apps/digital-human/app.css?v=12"
     ]
   },
   "demo_guard": {
