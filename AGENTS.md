@@ -388,6 +388,18 @@ commit 仍能按 SHA 访问）。
    回归：`scripts/verify_peer_isolation.py`（API 层）+
    `scripts/verify_stop_local_skips_adopted.py`（registry 层）。
 
+   ⚠️⚠️ **`DELETE /api/compute/instances` 不校验来源**（2026-11-30 真机踩到）——
+   局域网里**任何一台机器**都能对本板发这条 DELETE ⇒ 把本板的模型**禁用**掉。
+
+   实测（2026-11-30 09:43）：`172.16.9.148` 发来一条 DELETE ⇒ 本板
+   `qwen3-tts` 的 worker 被卸载（`stop_instance_local … elapsed=12.27s`）⇒
+   **正在飞的那一句**报 `session is closed` ⇒ 配音导出的整个作业作废。
+
+   ⇒ 该端点的 docstring 写了「推理进行中禁用会打断推理」，但**没写
+   「别人也能禁用你」**。
+   ⇒ **还没修**（本轮只取证）：加**来源校验**（只允许本机 loopback 或已知
+   管理端调用），或者给 DELETE 加**「本板是否有在跑的推理」**的保护。
+
    > ⚠️ **回归脚本必须 mock `PUT`/`DELETE /api/compute/active-app`** ——
    > `DELETE` 会把 `compute.autostart` **一起清空**（`clear_active_app`），
    > 回归脚本不该改生产配置。`PUT` 会把承载该卡 caps 的 `(model, npu)`
