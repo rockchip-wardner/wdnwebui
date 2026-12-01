@@ -199,22 +199,58 @@ sudo -n /usr/bin/rknn-smi info -t memory          # 每张卡的 Total / Free
 
 ⇒ 「装得下吗」要按**实测**算，别按估值算。
 
-### ⑤ ⚠️ **视觉定位还没改**（2026-12-01 查清，未动手）
+### ⑤ ✅ **视觉定位已改成「只许本机」**（2026-12-01 查清 → 当天动手）
 
-⇒ 「视频目标定位」卡（`video-target-localization`）**仍在解析远端实例**
-（`LocateAnything-3b adopted`，本机没装这个模型）⇒ 与上面的新原则
-**不一致**。查清结论：
+⇒ 「视频目标定位」卡（`video-target-localization`）原来**在用远端实例**
+（`LocateAnything-3b adopted`，本机没装这个模型）⇒ 与新原则**不一致**。
+查清结论：
 
 | 问题 | 结论 |
 |---|---|
 | **谁在轮询** | `app/core/video/multi_api.py` 的 **WS 状态帧**（1 Hz）调 `detector.snapshot()` ⇒ `registry.get_session(VISION_GROUNDING)` ⇒ 返回**远端**句柄 |
 | **多久一次** | **1 Hz / 每个连着的客户端**（实测 60 s 内 58 次） |
-| **是不是后台残留** | ⚠️ **不是服务端后台线程** —— 是 **`172.16.9.18` 上一个还开着的浏览器 tab**（停在视频目标定位页）**保持着 WS**；服务每次重启它就自动重连（`WebSocket /api/video-target-localization/ws [accepted]` 一次服务重启一次） |
-| **有没有真在用对端算力** | **此刻没有**：`detector.enabled=false`、`session.state=idle`、`channels=0`、`vlm.running=false`、`total_frames=0` ⇒ **一帧都没发给对端**，这 1 Hz 只是**探活**（问「这个能力有没有实例」） |
-| ⚠️ **但真跑起来就会用** | `detector_base.py` 的 **frame infer 路径**用的是 `get_session(_required_cap)`（**没带** `include_remote=False`）⇒ 用户一旦真的在那一页做检测，**帧就发到对端的 LocateAnything** ⇒ **那才是真的「用远端设备的服务」** |
+| **是不是后台残留** | ⚠️ **不是服务端后台线程** —— 是 **`172.16.9.18` 上一个还开着的浏览器 tab**（停在视频目标定位页）**保持着 WS**；服务每次重启它就自动重连 |
+| **之前有没有真在用对端算力** | 探活阶段**没有**（`detector.enabled=false`、`total_frames=0`）；⚠️ **但用户一旦真的做检测，帧就发到对端**（frame infer 路径没带 `include_remote=False`） |
 
-⇒ **本轮按用户决定：只查清、暂不改**（改了会让「视频目标定位」页在本机
-没有该模型时直接不可用）⇒ 记在这里，别忘了。
+#### 改了什么（`app/core/llm/detector_base.py` + `app/core/compute/registry.py`）
+
+* **frame infer（真发帧的地方）** ⇒ 三个分支
+  （`pin` / `_chosen_model_id` / 自动挑）**全部** `include_remote=False`
+  ⇒ **帧绝不外发**。
+* **就绪探针 `snapshot()`** ⇒ 同一把开关 ⇒ 页面**不再显示「就绪」然后
+  每帧失败**（`session_ready=false` + `init_error` 说清原因）。
+* **点「开始」`start()`** ⇒ 同一把开关 ⇒ **早失败**（含「用户选的实例是
+  对端的」和「钉死的实例是对端的」两种）。
+* **`registry.get_session_for_model()`** 新增 `include_remote` 形参
+  （默认 `True` ⇒ **其它调用方行为不变**）。
+* **`registry._disabled_reason()`**（新）⇒ 报错文案会说清
+  「本机没有该模型；远端有 N 个（X），但按规则**不使用远端实例**」
+  ⇒ 用户一眼知道是「本机没装」而不是「服务坏了」。
+
+#### ⚠️ 后果（本机现状）
+
+* 本机**没有任何视觉实例**（只有 `qwen3-asr` / `qwen3-tts` / `hy-mt-1-5`）
+  ⇒ 「视频目标定位」页现在会**明确报「功能未启用」**，**不再借对端**。
+  ⇒ 要用这一页 ⇒ **在本机装/启用 LocateAnything-3b**。
+* `swcap_vision_chat`（视频目标检测 / 音视频描述）**本机远端都没有**
+  ⇒ 那两页本来也用不了（模型 `qwen3.5-vl-4b` 已装但没起）。
+
+#### 回归
+
+`scripts/verify_vision_local_only.py`（**新增**，29 条，不占 NPU）：
+注册表层（只许本机 ⇒ 抛错 + 文案）／detector 层（**远端 session 一次都
+没被调用**）／源码级护栏（AST 扫 `detector_base` 里**每个**
+`get_session*` 调用都带 `include_remote=False`）。
+
+⚠️ **还没改的同类路径**（本轮按用户指示只动「视觉定位」）：
+
+| 路径 | 现状 |
+|---|---|
+| `app/core/video/search.py:758`（**视频内容检索**） | 用 `swcap_vision_embedding` ⇒ 现在解析到**远端**的 `qwen3-vl-embedding-2b` ⇒ **帧仍然会发给对端** |
+| `app/core/depth/depth_detector.py`（**视频深度估计**） | 独立的 `DepthDetector` 类 ⇒ `get_session(capability)` **没有** `include_remote=False` ⇒ 同上 |
+| `app/core/audio/multi_session.py`（**音频分析 / omni**） | `get_session_for_model(AUDIO_CHAT)` ⇒ 同上 |
+
+⇒ 这三条**要改就跟用户说一声**（改了会让对应卡片在本机没模型时不可用）。
 
 ---
 
