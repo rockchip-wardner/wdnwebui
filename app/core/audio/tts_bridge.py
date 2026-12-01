@@ -349,7 +349,8 @@ class _SynthJob:
 def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
                    ref_speaker: str = "", volume: float = 0.5,
                    first_window_frames: int = 0,
-                   busy_wait_sec: float = 90.0) -> tuple:
+                   busy_wait_sec: float = 90.0,
+                   stats: Optional[dict] = None) -> tuple:
     """合成一句话 ⇒ ``(pcm_float32_bytes, sample_rate)``。
 
     ⚠️ **不落盘、不播放** —— 配音导出要拿到 PCM **自己拼**成一条音轨。
@@ -364,6 +365,11 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
     还会看**上一次那个 worker 线程是不是还活着** ⇒ 上一句刚合成完、
     线程还没退出时，下一句就会撞上这个错。
     ⇒ 这里**重试到它让开**（最多等 ``busy_wait_sec``）。
+
+    ⚠️ **``stats``**（2026-12-01 加）—— 调用方传一个 dict 进来 ⇒ 这里把
+    **「重试次数」/「重试白等的秒数」/「真实推理秒数」**填进去。
+    ⇒ 配音导出要靠它算「每句的固定开销」⇒ 慢的时候才知道是**模型慢**
+    还是**排队白等**慢。
 
     Raises:
         TTSUnavailable: 插件没装 / TTS 实例没跑。
@@ -385,6 +391,9 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
     job = _SynthJob(text, language, speaker, ref_speaker, volume,
                     first_window_frames)
     deadline = time.monotonic() + float(busy_wait_sec)
+    _retries = 0
+    _waited = 0.0
+    _infer = 0.0
     while True:
         chunks = []
         rates = []
@@ -395,6 +404,7 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
                 chunks.append(flat)
                 rates.append(int(sr))
 
+        _t0 = time.monotonic()
         try:
             snap = sess.run_queued(job, sink=_sink)
         except RuntimeError as exc:
@@ -402,20 +412,30 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
             if ("正在运行" in msg or "正在清理" in msg) and \
                     time.monotonic() < deadline:
                 # ⚠️ **上一个 worker 线程还没退出** ⇒ 等它让开再试。
+                _retries += 1
+                _infer += time.monotonic() - _t0
                 time.sleep(0.4)
+                _waited += 0.4
                 continue
             raise
+        _infer += time.monotonic() - _t0
         err = str((snap or {}).get("error") or "")
         if err:
             if ("正在运行" in err or "正在清理" in err) and \
                     time.monotonic() < deadline:
+                _retries += 1
                 time.sleep(0.4)
+                _waited += 0.4
                 continue
             raise RuntimeError("合成失败: {}".format(err))
         if not chunks:
             raise RuntimeError("合成没有产出音频")
         sr = rates[0] if rates else 24000
         pcm = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+        if stats is not None:
+            stats["retries"] = _retries
+            stats["waited_sec"] = round(_waited, 3)
+            stats["infer_sec"] = round(_infer, 3)
         return pcm.astype("<f4").tobytes(), int(sr)
 
 
