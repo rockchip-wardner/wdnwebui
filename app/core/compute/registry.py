@@ -5480,7 +5480,8 @@ class ComputeRegistry:
 
     def get_session(self, capability_type: str,
                     npu_index: Optional[int] = None,
-                    replica: Optional[int] = None) -> Any:
+                    replica: Optional[int] = None,
+                    include_remote: bool = True) -> Any:
         """Return the ``LLMRPCSession`` of one running instance exposing
         ``capability_type``. Raises RuntimeError if none.
 
@@ -5498,8 +5499,16 @@ class ComputeRegistry:
         worker ⇒ 能真正并行），两个消费者可以**各占一份**⇒ 并发提速。
         ⇒ 传了 ``replica`` 就**只**认那一份；``npu_index`` 与
         ``replica`` 可以一起传（= 精确指名某一个 worker）。
+
+        ⚠️⚠️ **``include_remote``**（2026-12-01 加）—— **只许本机**。
+        ⇒ 默认 ``True``（本机优先、无本机才退回 peer）＝ 旧行为；
+        ⇒ 传 ``False`` ⇒ **绝不**返回对端板子的实例 ⇒ 本机没有就抛
+        「功能未启用」⇒ 调用方**不会**在毫不知情的情况下把活甩给对端。
+        ⇒ **TTS 走这条**（见 ``cards/tts/service.py::_resolve_session``）：
+        语音必须本机出（PCM 走网络 ⇒ 又慢又不稳，而且**要用远端设备的服务**）。
         """
-        handles = self.list_sessions(capability_type, include_remote=True)
+        handles = self.list_sessions(capability_type,
+                                     include_remote=include_remote)
         if npu_index is not None:
             handles = [h for h in handles if h.npu_index == npu_index]
         if replica is not None:
