@@ -75,7 +75,7 @@ MAX_SEGMENT_SEC = 9.0
 #: 流式模式下**除第一段外**每段攒到多长（秒）。
 #:
 #: 特征前端（fbank + encoder）是**定长桶**：不管段多长，一次推理都是固定的
-#: ~0.52 s。所以段越短，这笔固定开销摊到每��秒音频上就越多：
+#: ~0.52 s。所以段越短，这笔固定开销摊到每秒音频上就越多：
 #:
 #: * 每块就渲（TTS 的块约 2 秒）⇒ 0.26 s/音频秒（渲染总耗时 0.90 s/音频秒，
 #:   只比 TTS 快 3%，余量很薄）；
@@ -563,10 +563,21 @@ class DigitalHumanService:
             job.state = "stopped"
             job.error = "已被用户停止"
         # 流式作业：TTS 还在跑，一并停掉（否则它会接着合成没人要的音频）。
+        #
+        # ⚠️ **owner="digital-human"**（2026-12-01）—— 只停**数字人自己**
+        #    发起的那一轮 ⇒ 共享单例上**别人的**活（配音导出 / 同传 /
+        #    语音生成卡）**不受影响**。
+        #    ⚠️ **插件版本兼容**：``owner`` 是 2026-12-01 才加的参数 ⇒
+        #    配了**旧版插件**时不能直接传 ⇒ 先看签名再决定。
         if job is not None and job.streaming:
             try:
                 from app.core.audio import tts_bridge
-                tts_bridge.get_session().stop()
+                import inspect
+                _sess = tts_bridge.get_session()
+                if "owner" in inspect.signature(_sess.stop).parameters:
+                    _sess.stop(owner="digital-human")
+                else:
+                    _sess.stop()
             except Exception as exc:  # noqa: BLE001
                 LOG.debug("digital_human: 停 TTS 失败: %s", exc)
 
@@ -665,7 +676,18 @@ class DigitalHumanService:
         sub_id = "dh-{}".format(job.id)
         queue = tts.subscribe_audio(sub_id, loop)
         try:
-            tts.start(req)
+            # ⚠️ **owner="digital-human"**（2026-12-01）—— ``TtsSession`` 是
+            #    **共享单例**（语音生成卡 / 同传 / 配音导出共用）⇒
+            #    **归属**决定「谁能停这一轮」⇒ 数字人的「停止」只停
+            #    **数字人自己**发起的那一轮 ⇒ **不会**误杀配音导出。
+            #
+            # ⚠️ **插件版本兼容**：``owner`` 是 2026-12-01 才加的参数 ⇒
+            #    配了**旧版插件**时不能直接传 ⇒ 先看签名再决定。
+            import inspect
+            if "owner" in inspect.signature(tts.start).parameters:
+                tts.start(req, owner="digital-human")
+            else:
+                tts.start(req)
         except Exception as exc:  # noqa: BLE001 —— 单例被占用 / 模型没启用
             tts.unsubscribe_audio(sub_id)
             job.state = "error"
