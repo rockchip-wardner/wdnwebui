@@ -225,6 +225,39 @@ def get_session():
         + ", ".join(_TTS_SESSION_MODULES))
 
 
+def tts_sessions() -> list:
+    """本机**每个** TTS 实例一个 ``TtsSession``（2026-12-01 加）。
+
+    ⚠️⚠️ **为什么要它**（O1：同卡第 2 份 TTS）——
+    同一个模型可以在**同一张卡**上跑多份（``max_replicas_per_card``），
+    每份 = 一个独立 worker 进程 = **独立的 NPU 上下文** ⇒ 真能并行。
+
+    而**一个** ``TtsSession`` 对象**只能跑一个推理**（``start()`` 忙时抛
+    「TTS 正在运行或正在清理」）⇒ 要并发就得有**多个对象**，各绑一份。
+
+    ⇒ 返回**按实例顺序**排好的列表（卡号升序、同卡按副本号升序）⇒
+    调用方拿第 i 个去驱动第 i 个 worker ⇒ **并行**。
+
+    ⚠️ **只给本机实例**（``include_remote=False``）—— 跨机的 PCM 要过网络
+    拉回来（同传那边早就有「语音必须本机出」的规定）。
+
+    ⇒ 插件没装 / 旧版插件没有池接口 ⇒ 退回**单例**（长度 1 ⇒ 行为不变）。
+    """
+    for mod_path in _TTS_SESSION_MODULES:
+        try:
+            mod = importlib.import_module(mod_path)
+        except ImportError:
+            continue
+        pool = getattr(mod, "get_session_pool", None)
+        if pool is None:
+            # ⚠️ **旧版插件**没有池接口 ⇒ 单例也能跑（只是不能并行）。
+            return [mod.get_session()]
+        return pool()
+    raise ImportError(
+        "TTS 会话实现不可用:候选路径全部 import 失败: "
+        + ", ".join(_TTS_SESSION_MODULES))
+
+
 # --------------------------------------------------------------------------- #
 # 同声传译队列（2026-11-21）
 # --------------------------------------------------------------------------- #
@@ -350,7 +383,8 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
                    ref_speaker: str = "", volume: float = 0.5,
                    first_window_frames: int = 0,
                    busy_wait_sec: float = 90.0,
-                   stats: Optional[dict] = None) -> tuple:
+                   stats: Optional[dict] = None,
+                   session=None) -> tuple:
     """合成一句话 ⇒ ``(pcm_float32_bytes, sample_rate)``。
 
     ⚠️ **不落盘、不播放** —— 配音导出要拿到 PCM **自己拼**成一条音轨。
@@ -371,6 +405,13 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
     ⇒ 配音导出要靠它算「每句的固定开销」⇒ 慢的时候才知道是**模型慢**
     还是**排队白等**慢。
 
+    ⚠️⚠️ **``session``**（2026-12-01 加，O1）—— 显式指定用**哪个**
+    ``TtsSession`` 去合成。
+    ⇒ 同一个模型可以在**同一张卡**上跑多份（每份一个独立 worker ⇒ 真能
+    并行）⇒ 配音导出给**每个消费者**各发一个绑定的 session ⇒ **并行
+    合成**。
+    ⇒ **不传 = 用单例**（旧行为：按能力现查，可能拿到任意一份）。
+
     Raises:
         TTSUnavailable: 插件没装 / TTS 实例没跑。
         RuntimeError: 合成失败（错误信息在 ``detail`` 里）。
@@ -379,7 +420,7 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
     if not text:
         raise ValueError("text 不能为空")
     try:
-        sess = get_session()
+        sess = session if session is not None else get_session()
     except ImportError as exc:
         raise TTSUnavailable(str(exc)) from exc
     if not getattr(sess, "available", False):

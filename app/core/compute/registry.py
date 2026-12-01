@@ -1392,6 +1392,13 @@ class SessionHandle:
     e.g. a worker that came up without a bind). ``source`` mirrors
     ``ModelInstance._source``; ``is_remote`` is the one bit callers
     actually branch on.
+
+    ⚠️⚠️ **``replica``**（2026-12-01 加）—— **同一张卡上的第几份**。
+    ⇒ 同一个模型可以在**同一张卡**上跑多份（``max_replicas_per_card``
+    决定几份；每份 = 一个独立 worker 进程 = 一个独立 NPU 上下文 ⇒
+    **真的能并行**）。
+    ⇒ 没有它就**分不清**「卡上的第 1 份」和「第 2 份」⇒
+    想让两个消费者各自占一份（并发提速）就做不到。
     """
 
     model_id: str
@@ -1401,6 +1408,8 @@ class SessionHandle:
     is_remote: bool
     session: Any
     npu_indices: tuple = ()
+    #: **同一张卡上的第几份**（0 起）。见类注释。
+    replica: int = 0
 
     @property
     def worker_key(self) -> str:
@@ -5427,6 +5436,12 @@ class ComputeRegistry:
         build are skipped — a half-usable handle is worse than a short
         list.
 
+        ⚠️⚠️ **同卡多副本的顺序**（2026-12-01 加）—— 排序键**多了一层
+        ``replica``** ⇒ 同卡的第 2 份稳定排在第 1 份**后面**。
+        ⇒ 原来只有 ``(local_first, npu_index)`` ⇒ 同卡多份时它们的相对
+        顺序是**字典插入序**（不稳定）⇒ 谁是「第 2 份」说不清 ⇒
+        「两个消费者各占一份」就没法实现。
+
         Returns ``[]`` when nothing matches; callers that need the old
         raise-on-empty behaviour should use :meth:`get_session`.
         """
@@ -5442,7 +5457,8 @@ class ComputeRegistry:
                      or inst._source in ("spawned", "adopted_local"))
             ]
         candidates.sort(key=lambda i: (local_first.get(i._source, 9),
-                                       i.npu_index))
+                                       i.npu_index,
+                                       i.replica))
         out: List[SessionHandle] = []
         for inst in candidates:
             pid = 0
@@ -5458,11 +5474,13 @@ class ComputeRegistry:
                 pid=pid,
                 is_remote=(inst._source == "adopted"),
                 session=inst.rpc_session_proxy,
+                replica=int(inst.replica or 0),
             ))
         return out
 
     def get_session(self, capability_type: str,
-                        npu_index: Optional[int] = None) -> Any:
+                    npu_index: Optional[int] = None,
+                    replica: Optional[int] = None) -> Any:
         """Return the ``LLMRPCSession`` of one running instance exposing
         ``capability_type``. Raises RuntimeError if none.
 
@@ -5474,18 +5492,27 @@ class ComputeRegistry:
         ``npu_index`` 用于指名某张卡 —— 同一个模型跑在两张卡上时，不传
         就是"取第一个"（本机优先 + 卡号升序，确定但不是你选的）；需要
         让用户选卡请改用 :meth:`list_sessions`。
+
+        ⚠️⚠️ **``replica``**（2026-12-01 加）—— 指名**同一张卡上的第几份**
+        （0 起）。⇒ 同一个模型在**同一张卡**上跑多份时（每份一个独立
+        worker ⇒ 能真正并行），两个消费者可以**各占一份**⇒ 并发提速。
+        ⇒ 传了 ``replica`` 就**只**认那一份；``npu_index`` 与
+        ``replica`` 可以一起传（= 精确指名某一个 worker）。
         """
         handles = self.list_sessions(capability_type, include_remote=True)
         if npu_index is not None:
             handles = [h for h in handles if h.npu_index == npu_index]
+        if replica is not None:
+            handles = [h for h in handles if h.replica == replica]
         if not handles:
             raise RuntimeError(f"功能未启用: {capability_type}")
         chosen = handles[0]
         LOG.info(
-            "get_session(%s): %s instance %s %s (npu=%s pid=%s)",
+            "get_session(%s): %s instance %s %s (npu=%s replica=%s pid=%s)",
             capability_type,
             "REMOTE" if chosen.is_remote else "LOCAL",
-            chosen.model_id, chosen.source, chosen.npu_index, chosen.pid)
+            chosen.model_id, chosen.source, chosen.npu_index,
+            chosen.replica, chosen.pid)
         return chosen.session
 
     def get_session_for_model(self, capability_type: str, model_id: str,
