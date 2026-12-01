@@ -442,7 +442,10 @@ class WechatVideoManager:
         from app.core.compute.registry import (
             get_registry, get_session_call_lock,
         )
-        session = get_registry().get_session(SoftwareCapability.VISION_EMBEDDING)
+        # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+        # —— 视频检索吃的是**用户的视频帧** ⇒ 不发给对端板子算。
+        session = get_registry().get_session(SoftwareCapability.VISION_EMBEDDING,
+                                               include_remote=False)
         lock = get_session_call_lock()
 
         # ---- 1. 固定文案确认（A 组合播报节点）----

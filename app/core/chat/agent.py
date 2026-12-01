@@ -109,7 +109,10 @@ def _build_instance(name: str, args: Optional[dict]):
     if spec.requires_capability:
         try:
             from app.core.compute.registry import get_registry
-            get_registry().get_session(spec.requires_capability)
+            # ⚠️⚠️ **只许本机**（2026-12-01）—— 与 ``tools/registry.py``
+            # 的暴露面判据保持一致（都只认本机）。
+            get_registry().get_session(spec.requires_capability,
+                                       include_remote=False)
         except Exception as exc:  # noqa: BLE001
             raise ToolExecutionError(name, exc) from exc
     try:

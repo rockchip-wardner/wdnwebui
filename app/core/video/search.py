@@ -754,8 +754,22 @@ class VideoSearchService:
                 "queries": out}
 
     def _ensure_session(self):
-        """从 ComputeRegistry 拿 embedding session。未启用抛 RuntimeError。"""
-        return get_registry().get_session(SoftwareCapability.VISION_EMBEDDING)
+        """从 ComputeRegistry 拿 embedding session。未启用抛 RuntimeError。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）——
+        ⇒ ``include_remote=False`` ⇒ 本机没有 embedding 模型就**报错**。
+
+        ⇒ **为什么这条特别重要**：embedding 算的是**视频帧** ⇒ 解析到
+        对端就等于把用户的画面送到别的板子上算（跨机还多一跳网络）。
+        ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」
+        （见 ``registry._disabled_reason``）。
+
+        ⚠️ 视频内容检索这张卡**本机没有** embedding 模型（实测：只有
+        对端 ``qwen3-vl-embedding-2b``）⇒ 改成只许本机后，这张卡
+        **在本机不可用** ⇒ 要用就**在本机**装/启用 embedding 模型。
+        """
+        return get_registry().get_session(SoftwareCapability.VISION_EMBEDDING,
+                                           include_remote=False)
 
     def clear_query(self) -> dict:
         """清空最近一次检索结果（query / hits），前端"清空"按钮调用。

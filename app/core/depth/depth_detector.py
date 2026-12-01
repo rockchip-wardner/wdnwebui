@@ -295,7 +295,11 @@ class DepthDetector:
         session_ready = False
         session_error = ""
         try:
-            sess = registry.get_session(capability)
+            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+            # —— 与 frame infer / start 同一把开关 ⇒ 深度页不再因为
+            # 「对端有 DepthAnythingV3」就显示就绪。
+            # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」。
+            sess = registry.get_session(capability, include_remote=False)
             session_ready = sess is not None
         except RuntimeError as e:
             session_error = str(e)
@@ -429,19 +433,26 @@ class DepthDetector:
         registry = get_registry()
 
         sessions: List[Tuple[Any, str, Optional[int]]] = []
+        # ⚠️⚠️ **只许本机**（2026-12-01）—— 深度估计吃的是**视频帧**
+        # ⇒ 解析到对端就等于把用户的画面送到别的板子上算。
+        # ⇒ 三个分支（勾选实例 / 指定 model_id / 自动挑）**全部**只认本机
+        # ⇒ 本机没有就**早失败**（别等跑起来才发现）。
         if models:
             for m in models:
                 mid = m.get("model_id")
                 npu = m.get("npu_index")
                 if not isinstance(mid, str) or not mid.strip():
                     raise ValueError(f"model_id 必须是非空字符串: {m!r}")
-                sess = registry.get_session_for_model(capability, mid.strip(), npu)
+                sess = registry.get_session_for_model(capability, mid.strip(),
+                                                      npu,
+                                                      include_remote=False)
                 sessions.append((sess, mid.strip(), npu))
         elif model_id:
-            sess = registry.get_session_for_model(capability, model_id.strip())
+            sess = registry.get_session_for_model(capability, model_id.strip(),
+                                                  include_remote=False)
             sessions.append((sess, model_id.strip(), None))
         else:
-            sess = registry.get_session(capability)
+            sess = registry.get_session(capability, include_remote=False)
             sessions.append((sess, "", None))
 
         self.stop()

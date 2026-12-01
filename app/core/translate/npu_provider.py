@@ -1280,12 +1280,15 @@ class NpuTranslateProvider(TranslationProvider):
         except Exception as exc:  # noqa: BLE001
             raise TranslationError(f"拿不到算力注册表: {exc}") from exc
         try:
-            return reg.get_session_for_model(self.capability, self.model_id)
+            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+            # ⇒ 译文是**用户的内容** ⇒ 不发给对端板子。
+            return reg.get_session_for_model(self.capability, self.model_id,
+                                              include_remote=False)
         except RuntimeError:
             pass
         # 指定的模型没跑 —— 只要**有** provider 提供这个能力就用它
         try:
-            return reg.get_session(self.capability)
+            return reg.get_session(self.capability, include_remote=False)
         except RuntimeError as exc:
             raise TranslationError(
                 f"NPU 翻译未启用（{self.capability} 没有正在运行的实例）"

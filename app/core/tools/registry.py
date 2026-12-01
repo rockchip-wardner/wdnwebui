@@ -243,7 +243,10 @@ def resolve_available_tool_names(channel: str = "") -> List[str]:
         if cap:
             try:
                 from app.core.compute.registry import get_registry
-                get_registry().get_session(cap)
+                # ⚠️⚠️ **只许本机**（2026-12-01）—— 工具真正执行时走的
+                # 能力解析**已经**是本机-only ⇒ 这里也得本机-only ⇒
+                # 否则会把「只有对端有」的工具暴露给用户，一点就失败。
+                get_registry().get_session(cap, include_remote=False)
             except Exception:  # noqa: BLE001
                 continue
         if spec.channels and channel not in spec.channels:

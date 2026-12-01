@@ -144,17 +144,29 @@ class FakeDepthSession:
 
 
 class FakeRegistry:
-    """假 ``ComputeRegistry`` —— 只实现深度 detector 用到的两个方法。"""
+    """假 ``ComputeRegistry`` —— 只实现深度 detector 用到的几个方法。
+
+    ⚠️ **签名要跟真 registry 一致**（2026-12-01）：真
+    ``get_session`` / ``get_session_for_model`` 都有 ``include_remote``
+    形参 ⇒ 深度链改成**只许本机**后就会传它 ⇒ 替身漏了这个 kwarg 会
+    直接 ``TypeError``。
+    """
 
     def __init__(self, sessions: List[FakeDepthSession]) -> None:
         self.sessions = sessions
+        #: 记下 ``include_remote`` ⇒ 断言深度链**只认本机**。
+        self.include_remote_seen: List[bool] = []
 
-    def get_session(self, capability_type, npu_index=None):
+    def get_session(self, capability_type, npu_index=None, replica=None,
+                    include_remote=True):
+        self.include_remote_seen.append(include_remote)
         if not self.sessions:
             raise RuntimeError(f"功能未启用: {capability_type}")
         return self.sessions[0]
 
-    def get_session_for_model(self, capability_type, model_id, npu_index=None):
+    def get_session_for_model(self, capability_type, model_id, npu_index=None,
+                              include_remote=True):
+        self.include_remote_seen.append(include_remote)
         for s in self.sessions:
             if getattr(s, "model_id", model_id) == model_id:
                 return s

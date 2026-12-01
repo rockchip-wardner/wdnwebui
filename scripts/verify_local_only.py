@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""回归：视觉推理**不许**用远端实例（2026-12-01 用户定案 · 全仓适用）。
+"""回归：**不许**用远端实例算用户的数据（2026-12-01 用户定案 · 全仓适用）。
 
 背景
 ----
-「视频目标定位」卡（``video-target-localization``）的 **frame infer 路径**
-原来调 ``registry.get_session(capability)`` ⇒ 默认**会**回退到 LAN peer
+用户定案：**不动、不用远端设备的服务** ⇒ 本机的功能**不许**把活甩给
+对端板子（哪怕对端更快）。
+
+起因是「视频目标定位」卡：它的 **frame infer 路径**原来调
+``registry.get_session(capability)`` ⇒ 默认**会**回退到 LAN peer
 ⇒ **用户的摄像头画面被逐帧发到别的板子上算**。
 
-真机现场（2026-12-01 实测）：本机**没有** LocateAnything-3b（只有
-``qwen3-asr`` / ``qwen3-tts`` / ``hy-mt-1-5`` 三个本机实例），
-而 peer 有 ⇒ 这一页一直在用**对端**的模型。
+⇒ 2026-12-01 起，**全仓**凡是「要把用户的数据送进模型」的地方都统一
+``include_remote=False``。送出去的数据包括：**视频帧**（视觉定位 / 深度
+估计 / 内容检索 / 视频目标检测 / 微信视频检索）、**麦克风音频**（ASR /
+音频分析 / omni / 微信 / USB HID 助手）、**图片**（图像编辑 / 图像生成）、
+**聊天与待审文本**（文本对话 / 内容审核 / 微信对话）、**译文**
+（NPU 翻译）。
 
-⇒ 用户定案：**不动、不用远端设备的服务** ⇒ 视觉这条链统一
-``include_remote=False``：
-
-  * ``detector_base._infer_sync()`` —— **真发帧的地方**；
-  * ``detector_base.snapshot()``    —— 就绪探针（别让页面显示「就绪」
-    然后每一帧都失败）；
-  * ``detector_base.start()``       —— 点「开始」时就失败，别拖到推理。
-
-⇒ 本机没有该模型 ⇒ **报错**，文案要说清「本机没有；远端有，但按规则不用」
-（见 ``registry._disabled_reason``）。
+⇒ 本机没有**正在运行**的对应模型 ⇒ **报错**（文案会说清「本机没跑；
+远端有，但按规则不用；本机已装 X，去算力页启用即可」——
+见 ``registry._disabled_reason``）。
 
 本脚本**不占 NPU**、不碰真机：
 
@@ -30,11 +29,16 @@
   B detector 层 —— 行为级：只有远端实例时 ``_infer_sync`` **返回 disabled
                 事件**，且**从不**碰远端 session；三个分支都带着
                 ``include_remote=False``。
-  C 源码级护栏 —— 三处都带着 ``include_remote=False``（防重构改回去）。
+  C 源码级护栏 —— ``detector_base`` 里每个 ``get_session*`` 都带
+                ``include_remote=False``（防重构改回去）。
+  D **全仓护栏** —— ``app/`` 与**所有**插件仓里，凡是 registry 的
+                ``get_session`` / ``get_session_for_model`` /
+                ``list_sessions`` 都**必须**显式带 ``include_remote=False``
+                （只有 TTS 单例那几处例外，见 ``_ALLOWED_NO_FLAG``）。
 
 用法::
 
-    .venv/bin/python scripts/verify_vision_local_only.py
+    .venv/bin/python scripts/verify_local_only.py
 """
 from __future__ import annotations
 
@@ -361,13 +365,112 @@ def part_source() -> None:
           f"{len(bad_all)}/{len(all_calls)} 个漏了")
 
 
+# --------------------------------------------------------------------------- #
+# D. 全仓护栏
+# --------------------------------------------------------------------------- #
+#: 允许**不带** ``include_remote=False`` 的少数几处 —— 全都是
+#: **TTS 单例**（``tts_bridge.get_session()`` / 插件的 ``mod.get_session()``），
+#: 它们**不是** registry 的调用 ⇒ 解析在 ``TtsSession._resolve_session()``
+#: 里 ⇒ 那里已经是 ``include_remote=False`` ⇒ 安全。
+#:
+#: ⇒ 这里用「精确的源码片段」匹配 ⇒ 新增调用点不会自动进白名单。
+_ALLOWED_NO_FLAG = (
+    ("app/core/audio/tts_bridge.py", "mod.get_session()"),
+    ("app/apps/digital_human/service.py", "tts_bridge.get_session()"),
+)
+
+
+def _plugin_roots() -> list[str]:
+    """所有插件仓的 ``src/`` 目录（``.venv/src/*/src``）。"""
+    import glob
+    roots = sorted(glob.glob(os.path.join(REPO, ".venv", "src", "*", "src")))
+    return roots
+
+
+def _scan_tree(root: str) -> list[tuple]:
+    """扫一个目录树，返回「没带开关」的 registry session 解析点。"""
+    import ast
+
+    bad = []
+    for dirpath, _, files in os.walk(root):
+        if "__pycache__" in dirpath:
+            continue
+        for fn in sorted(files):
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                src = open(path, encoding="utf-8").read()
+                tree = ast.parse(src)
+            except Exception:  # noqa: BLE001 — 扫不到就跳过，不误伤
+                continue
+            rel = os.path.relpath(path, REPO)
+            lines = src.splitlines()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = getattr(func, "attr", None)
+                if name not in ("get_session", "get_session_for_model",
+                                "list_sessions"):
+                    continue
+                has_flag = False
+                for kw in node.keywords:
+                    if kw.arg == "include_remote":
+                        has_flag = (isinstance(kw.value, ast.Constant)
+                                    and kw.value.value is False)
+                if has_flag:
+                    continue
+                # ⚠️ **registry 自己的实现**（``self.list_sessions(...)``）——
+                # 那就是「开关」本身的实现处 ⇒ 内部当然要显式传
+                # ``include_remote=...``（有的传变量、有的故意传 True 去
+                # 找远端好写提示文案）⇒ 不算漏网。
+                if rel.replace(os.sep, "/").endswith(
+                        "app/core/compute/registry.py") \
+                        and isinstance(func, ast.Attribute) \
+                        and getattr(func.value, "id", None) == "self" \
+                        and name == "list_sessions":
+                    continue
+                # 白名单：TTS 单例
+                snippet = lines[node.lineno - 1].strip()
+                if any(rel.endswith(ar[0]) and ar[1] in snippet
+                       for ar in _ALLOWED_NO_FLAG):
+                    continue
+                bad.append((rel, node.lineno, name, snippet))
+    return bad
+
+
+def part_repo_guard() -> None:
+    print("\n[D] 全仓护栏：registry 的 session 解析必须带 "
+          "include_remote=False")
+    roots = [os.path.join(REPO, "app")] + _plugin_roots()
+    total_bad = []
+    for root in roots:
+        rel_root = os.path.relpath(root, REPO)
+        bad = _scan_tree(root)
+        total_bad.extend(bad)
+        label = ("宿主 app/" if rel_root == "app"
+                 else rel_root.replace(".venv/src/", "插件 "))
+        check(f"{label}：没有「不带开关」的 session 解析",
+              not bad,
+              "\n".join(f"      {p}:{ln}  {n}\n        {t}"
+                        for p, ln, n, t in bad[:8]))
+    check(f"全仓合计 {len(total_bad)} 处漏网", not total_bad,
+          str(len(total_bad)))
+
+    # 白名单本身也别悄悄变多（新增例外必须有人想清楚）。
+    check(f"白名单仍只有 {len(_ALLOWED_NO_FLAG)} 条（TTS 单例）",
+          len(_ALLOWED_NO_FLAG) == 2, str(_ALLOWED_NO_FLAG))
+
+
 def main() -> int:
     print("=" * 72)
-    print("视觉推理：禁止使用远端实例（2026-12-01）")
+    print("禁止使用远端实例算用户的数据（2026-12-01）")
     print("=" * 72)
     part_registry()
     part_detector()
     part_source()
+    part_repo_guard()
     print("\n" + "=" * 72)
     print(f"通过 {_PASS} / 失败 {_FAIL}")
     print("=" * 72)

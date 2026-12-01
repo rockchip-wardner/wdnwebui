@@ -64,9 +64,13 @@ class TtsAlert:
             return {"text": "", "played": False, "error": "text 为空"}
 
         # 能力门控：未启用 swcap_text_to_speech → 抛错，由 detector 写入错误事件。
+        # ⚠️⚠️ **只许本机**（2026-12-01）—— 真合成走 ``tts_bridge``
+        # （已本机-only）⇒ 这里也必须本机-only，否则会因**对端**有 TTS
+        # 就放行、然后实际合成报「功能未启用」。
         from app.core.compute.registry import get_registry
         try:
-            get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH)
+            get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH,
+                                       include_remote=False)
         except RuntimeError as e:
             raise RuntimeError(str(e)) from e
 

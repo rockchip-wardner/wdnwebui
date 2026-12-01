@@ -2276,7 +2276,11 @@ class ComputeRegistry:
             reason = ""
             if spec.requires_capability:
                 try:
-                    self.get_session(spec.requires_capability)
+                    # ⚠️⚠️ **只许本机**（2026-12-01）—— 与
+                    # ``tools/registry.py`` 的暴露面判据一致（都只认本机）
+                    # ⇒ 别把「只有对端有」的工具标成 available。
+                    self.get_session(spec.requires_capability,
+                                     include_remote=False)
                 except RuntimeError as e:
                     available = False
                     reason = str(e)
@@ -5577,21 +5581,23 @@ class ComputeRegistry:
                           model_id: Optional[str] = None) -> str:
         """「功能未启用」的**人话**——尤其要说清「远端有，但按规则不用」。
 
-        ⚠️ **为什么需要它**（2026-12-01）—— 视觉定位那条路改成本机-only
-        之后，用户看到的若是干巴巴的「功能未启用: swcap_vision_grounding」
-        ⇒ 他会以为模型没装、或者服务坏了。
-        ⇒ 实际是「本机没这个模型，**远端有**，但按「不用远端设备的服务」
-        的规矩不借」⇒ 把这句话直接说出来。
+        ⚠️ **为什么需要它**（2026-12-01）—— 视觉 / 音频 / 翻译这些链
+        改成本机-only 之后，用户看到的若是干巴巴的「功能未启用:
+        swcap_vision_grounding」⇒ 他会以为模型没装、或者服务坏了。
+        ⇒ 实际是「本机**装了但没启用**」（算力页里启一下就行），
+        而**远端有**、但按「不用远端设备的服务」的规矩不借 ⇒ 把这两句
+        都说出来，用户一眼知道该做什么。
 
-        ⇒ 只在**确实存在远端实例**时才加这句 ⇒ 别把普通「没装模型」
-        的情况说成远端问题。
+        ⇒ 只在**确实存在远端实例**时才加「远端有…」那句 ⇒ 别把普通
+        「没装模型」的情况说成远端问题。
         """
         base = f"功能未启用: {capability_type}"
         if model_id:
             base += f" (model_id={model_id!r} 未在 running 实例中找到)"
         if include_remote:
             return base
-        # 只许本机 ⇒ 看看是不是「远端其实有」⇒ 是就把话说清楚。
+
+        # ① 远端其实有？⇒ 说清「不借」。
         try:
             remote = [h for h in self.list_sessions(
                 capability_type, include_remote=True, model_id=model_id)
@@ -5600,10 +5606,41 @@ class ComputeRegistry:
             remote = []
         if remote:
             models = sorted({h.model_id for h in remote})
-            return (f"{base}（本机没有该模型；远端有 "
-                    f"{len(remote)} 个（{', '.join(models)}），"
-                    f"但按规则**不使用远端实例**）")
+            base += (f"（本机没有**正在运行**的该模型；远端有 {len(remote)} 个"
+                     f"（{', '.join(models)}），但按规则**不使用远端实例**）")
+        else:
+            base += "（本机没有**正在运行**的该模型）"
+
+        # ② 本机装了但没跑？⇒ 直接告诉用户去哪儿启用。
+        installed = self._installed_not_running(capability_type)
+        if installed:
+            base += (f" —— 本机已装 {', '.join(installed)}，"
+                     f"在**算力页**启用它即可")
         return base
+
+    def _installed_not_running(self, capability_type: str) -> List[str]:
+        """本机**装了但没跑起来**的、能提供该能力的模型 id 列表。
+
+        ⇒ 用来把「功能未启用」变成可执行的提示（「去算力页启用 X」）。
+        ⇒ 只看**本机**的（catalog 里 ``_source`` 不是 ``adopted`` 的）。
+        ⇒ 查不到就返回空列表 ⇒ 报错文案退回普通形态。
+        """
+        try:
+            services = self.list_with_source()
+        except Exception:  # noqa: BLE001
+            return []
+        out: List[str] = []
+        for svc in services:
+            if svc.get("_source") == "adopted":
+                continue                      # 对端提供的 ⇒ 不算「本机装了」
+            if svc.get("status") == "running":
+                continue                      # 已经跑着（那就不是这个原因）
+            caps = svc.get("capability_types") or []
+            if capability_type in caps:
+                mid = str(svc.get("model_id") or "")
+                if mid:
+                    out.append(mid)
+        return sorted(set(out))
 
     def _list_running_covering(self, wanted: set[str]) -> list[dict]:
         """Running instances whose ``capability_types`` contain **all** of ``wanted``.

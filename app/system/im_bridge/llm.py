@@ -81,10 +81,16 @@ class _LlmBridge:
 
     # ------------------------------------------------------------- 状态
     def available(self) -> bool:
-        """对话模型是否已加载、可对话（用于前端置灰 + 后端开启校验）。"""
+        """对话模型是否已加载、可对话（用于前端置灰 + 后端开启校验）。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+        ⇒ 微信里的**聊天内容**是用户的数据 ⇒ 不发给对端板子算。
+        ⇒ 本机没启对话模型 ⇒ 这一整块不可用（去算力页启用）。
+        """
         try:
             from app.core.compute.registry import get_registry
-            get_registry().get_session("swcap_text_chat")
+            get_registry().get_session("swcap_text_chat",
+                                       include_remote=False)
             return True
         except RuntimeError:
             return False
@@ -191,7 +197,10 @@ class _LlmBridge:
         其辞。"""
         try:
             from app.core.compute.registry import get_registry
-            get_registry().get_session(SoftwareCapability.VISION_EMBEDDING)
+            # ⚠️⚠️ **只许本机**（2026-12-01）—— 图片检索吃的是**用户的
+            # 图片** ⇒ 不发给对端板子。
+            get_registry().get_session(SoftwareCapability.VISION_EMBEDDING,
+                                       include_remote=False)
         except Exception as exc:  # noqa: BLE001
             _LOG.info("wechat video skipped for %s (model disabled): %s",
                       user_id, exc)
@@ -328,7 +337,10 @@ class _LlmBridge:
         from app.core.compute.registry import get_registry
 
         try:
-            session = get_registry().get_session("swcap_text_chat")
+            # ⚠️⚠️ **只许本机**（2026-12-01）—— 微信里的**聊天内容**是
+            # 用户的数据 ⇒ 不发给对端板子算。
+            session = get_registry().get_session("swcap_text_chat",
+                                                 include_remote=False)
         except RuntimeError as e:
             self._reply_no_context(user_id, f"功能未启用: swcap_text_chat（{e}）")
             return

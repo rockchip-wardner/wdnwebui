@@ -441,9 +441,14 @@ class DigitalHumanService:
 
         拿不到 ⇒ 抛 ``RuntimeError``（"功能未启用: swcap_avatar_render"），
         调用方把它翻译成给用户看的提示。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
+        ⇒ 数字人渲染吃的是**用户的画面/形象** ⇒ 不发给对端板子。
+        ⇒ 本机没启这个模型就**报错**（文案会说清「去算力页启用」）。
         """
         from app.core.compute.registry import get_registry
-        return get_registry().get_session(COMPUTE_CAPABILITY)
+        return get_registry().get_session(COMPUTE_CAPABILITY,
+                                           include_remote=False)
 
     # ------------------------------------------------------------------ #
     # 状态

@@ -310,7 +310,14 @@ def test_capability_filter_still_applies_with_channel_filter(monkeypatch):
 
     # monkeypatch compute.registry.get_registry
     class _FakeRegistry:
-        def get_session(self, cap):
+        #: 记下 ``include_remote`` ⇒ 断言「工具暴露面只认本机」
+        #: （2026-12-01：``resolve_available_tool_names`` 改成
+        #: ``include_remote=False``，否则会把「只有对端有」的工具暴露出去）。
+        seen: list = []
+
+        def get_session(self, cap, npu_index=None, replica=None,
+                        include_remote=True):
+            type(self).seen.append(include_remote)
             if cap == "swcap_a":
                 return object()  # 加载成功
             raise RuntimeError(f"功能未启用: {cap}")  # 未加载
@@ -329,6 +336,14 @@ def test_capability_filter_still_applies_with_channel_filter(monkeypatch):
     assert "_CapA" in wx2
     assert "_CapB" not in wx2, (
         "FAIL: channel 不匹配 + capability 未加载 → 排除(双重)"
+    )
+
+    # ⚠️ 工具暴露面也**只认本机**（2026-12-01）⇒ 否则会把「只有对端有」
+    # 的工具暴露给用户，一点就失败。
+    assert _FakeRegistry.seen, "替身没被调用过"
+    assert all(v is False for v in _FakeRegistry.seen), (
+        f"FAIL: 工具暴露面必须用 include_remote=False, got "
+        f"{_FakeRegistry.seen}"
     )
 
 

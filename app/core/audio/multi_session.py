@@ -319,16 +319,27 @@ class MultiAudioSession:
 
     # ------------------------------------------------------------------ #
     def _get_session(self):
-        """拿 Omni session。失败时重取一次（worker 可能重启过）。"""
+        """拿 Omni session。失败时重取一次（worker 可能重启过）。
+
+        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）——
+        ⇒ ``include_remote=False`` ⇒ 本机没有 omni 模型就**报错**。
+
+        ⇒ **为什么这条特别重要**：送进去的是**麦克风的音频** ⇒ 解析到
+        对端就等于把现场声音送到别的板子上算（跨机还多一跳网络，延迟更大）。
+        ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」
+        （见 ``registry._disabled_reason``）。
+        """
         if self._session is not None:
             return self._session
         from app.core.compute.registry import get_registry
         reg = get_registry()
         if self._model_id:
             self._session = reg.get_session_for_model(
-                SoftwareCapability.AUDIO_CHAT, self._model_id)
+                SoftwareCapability.AUDIO_CHAT, self._model_id,
+                include_remote=False)
         else:
-            self._session = reg.get_session(SoftwareCapability.AUDIO_CHAT)
+            self._session = reg.get_session(SoftwareCapability.AUDIO_CHAT,
+                                            include_remote=False)
         return self._session
 
     def _infer(self, ch: _Channel, chunk: AudioChunk, gen: int) -> None:
