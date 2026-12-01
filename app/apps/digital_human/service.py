@@ -343,6 +343,11 @@ class DigitalHumanService:
         #: 上一段作业的 worker 回报（耗时 / decoder 后端 …）—— 状态面板用。
         self._last_summary: dict = {}
         self._last_error: str = ""
+        #: **在飞的渲染 RPC 数** —— 作业收尾要释放渲染器素材（1.6 GB），
+        #: 但**不能**在渲染还跑着的时候释放（worker 正在读那些素材）⇒
+        #: 释放前先等它归零。
+        self._render_inflight = 0
+        self._render_lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # 模型目录 / 形象库
@@ -714,14 +719,22 @@ class DigitalHumanService:
                 # 用户主动停的 —— 不算失败
                 job.state = "stopped"
                 job.error = "已被用户停止"
-                return
-            LOG.exception("digital_human: 流式作业失败")
-            job.state = "error"
-            job.error = "{}: {}".format(type(exc).__name__, exc)
-            self._last_error = job.error
+            else:
+                LOG.exception("digital_human: 流式作业失败")
+                job.state = "error"
+                job.error = "{}: {}".format(type(exc).__name__, exc)
+                self._last_error = job.error
+            # ⚠️ **异常收尾也要释放渲染器素材**（1.6 GB）—— 嵌入式内存很贵。
+            # 正常结束走下面的「正常路径」，这里补的是「按停 / TTS 失败」。
+            await loop.run_in_executor(None, self._release_renderer)
             return
         finally:
             tts.unsubscribe_audio(sub_id)
+
+        # ⚠️ **作业收尾：释放渲染器素材**（1.6 GB）—— 嵌入式设备内存很贵，
+        # 作业之间不该常驻。正常结束时最后一段已经带 ``release_after=True``
+        # 就地释放过了，这里再调一次是**幂等**的。
+        await loop.run_in_executor(None, self._release_renderer)
 
         # ---- 收尾：帧数 / 时长 / 尺寸 ---- #
         job.frame_count = self._count_frames(job.work_dir / "frames")
@@ -899,19 +912,74 @@ class DigitalHumanService:
                   "（frame_offset=%d, 尾=%s）",
                   len(pcm), len(pcm) // max(1, 2 * channels), rate,
                   frame_offset, is_last)
-        summary, _video = sess.render_avatar(
-            pcm,
-            avatar_id=job.avatar_id,
-            fps=FPS,
-            stride=job.stride,
-            sample_rate=rate,
-            n_channels=channels,
-            sample_width=2,
-            out_dir=str(frames_dir),
-            frame_offset=frame_offset,
-            tail_pad=is_last,
-        )
+        t_seg = time.time()
+        with self._render_lock:
+            self._render_inflight += 1
+        try:
+            summary, _video = sess.render_avatar(
+                pcm,
+                avatar_id=job.avatar_id,
+                fps=FPS,
+                stride=job.stride,
+                sample_rate=rate,
+                n_channels=channels,
+                sample_width=2,
+                out_dir=str(frames_dir),
+                frame_offset=frame_offset,
+                tail_pad=is_last,
+                # ⚠️ **最后一段渲完就把渲染器释放掉** —— 嵌入式设备内存很贵，
+                # 一个渲染器要占 1.6 GB（latent + 背景帧 + 参考图）⇒ 作业之间
+                # 不该常驻。段与段之间**不**释放（同一作业复用同一个渲染器，
+                # 重建一次 2.7 s）。
+                release_after=is_last,
+            )
+        finally:
+            with self._render_lock:
+                self._render_inflight -= 1
+        LOG.info("digital_human: 段 墙钟 %d ms, worker 报 %s ms "
+                 "(features %s + mouth %s + render %s) release_after=%s",
+                 int((time.time() - t_seg) * 1000),
+                 (summary or {}).get("total_ms"),
+                 (summary or {}).get("features_ms"),
+                 (summary or {}).get("mouth_ms"),
+                 (summary or {}).get("render_ms"),
+                 is_last)
         return summary or {}
+
+    def _release_renderer(self, timeout_s: float = 30.0) -> None:
+        """作业收尾：把 worker 里缓存的**渲染器素材**丢掉。
+
+        嵌入式设备内存很贵 —— 一个渲染器要占 **1.6 GB**（latent 885 MB +
+        背景帧 649 MB + 参考图 66 MB）⇒ 作业之间不该常驻。
+
+        * 作业**正常结束** ⇒ 最后一段带 ``release_after=True``，worker 里
+          就地释放了，这里再调一次是**幂等**的（没有缓存项 ⇒ 释放 0 个）；
+        * 作业**异常收尾**（用户按停 / TTS 失败 / RPC 超时）⇒ 那一段没有
+          那个标志，渲染器留在缓存里 ⇒ 靠这里清掉。
+
+        ⚠️ **必须等在飞的渲染结束** —— worker 正在读那些素材，中途释放会
+        让渲染读到已释放的内存（段错误 / 画面花）。所以先等
+        ``_render_inflight`` 归零再发释放请求。
+        """
+        deadline = time.time() + max(0.0, timeout_s)
+        while time.time() < deadline:
+            with self._render_lock:
+                if self._render_inflight <= 0:
+                    break
+            time.sleep(0.05)
+        else:
+            LOG.warning("digital_human: 还有渲染在飞，不释放渲染器")
+            return
+        try:
+            sess = self._session()
+        except Exception:  # noqa: BLE001 —— 模型没启用就没得释放
+            return
+        try:
+            info = sess.release_avatar()
+        except Exception as exc:  # noqa: BLE001 —— 释放失败不影响作业结果
+            LOG.debug("digital_human: 释放渲染器失败: %s", exc)
+            return
+        LOG.info("digital_human: 作业收尾释放渲染器 %s", info)
 
     async def wav_stream(self, job: Job):
         """把作业的音频**边合成边吐**给浏览器（长度未知的 chunked WAV）。
@@ -1003,6 +1071,7 @@ class DigitalHumanService:
                    "render_ms": 0, "duration_s": 0.0}
             for seg_index, seg_pcm in enumerate(segments):
                 self._check_stop(job)
+                t_seg = time.time()
                 seg_summary, seg_video = sess.render_avatar(
                     seg_pcm,
                     avatar_id=job.avatar_id,
@@ -1015,6 +1084,26 @@ class DigitalHumanService:
                     frame_offset=frame_offset,
                     # 尾巴淡出**只有最后一段**做 —— 每段都补的话帧号会漂
                     tail_pad=(seg_index == len(segments) - 1),
+                    # ⚠️ **作业结束就释放渲染器** —— 嵌入式设备内存很贵，
+                    # 一个渲染器要占 1.5 GB（latent + 背景帧）+ 3 个 NPU 上下文
+                    # ⇒ 作业之间不常驻。段与段之间**不**释放（同一作业复用
+                    # 同一个渲染器，重建一次 2.7 s）。
+                    release_after=(seg_index == len(segments) - 1),
+                )
+                # ⚠️ **分段耗时明细** —— 「宿主看到的墙钟」与「worker 自报的
+                # total_ms」之间的差就是 **RPC 传输 + worker 侧未计时的开销**。
+                # 差得多 ⇒ 不是渲染慢，是**分段之间的串行**（音频特征/嘴型推理
+                # 与渲染抢同一块 NPU，只能排队）⇒ 要提速得把两段重叠起来。
+                LOG.info(
+                    "digital_human: 第 %d/%d 段 墙钟 %d ms, worker 报 %s ms "
+                    "(features %s + mouth %s + render %s) release_after=%s",
+                    seg_index + 1, len(segments),
+                    int((time.time() - t_seg) * 1000),
+                    seg_summary.get("total_ms"),
+                    seg_summary.get("features_ms"),
+                    seg_summary.get("mouth_ms"),
+                    seg_summary.get("render_ms"),
+                    seg_index == len(segments) - 1,
                 )
                 for key in ("features_ms", "mouth_ms", "smooth_ms", "render_ms"):
                     acc[key] += int(seg_summary.get(key) or 0)
@@ -1062,6 +1151,15 @@ class DigitalHumanService:
             job.state = "error"
             job.error = "{}: {}".format(type(exc).__name__, exc)
             self._last_error = job.error
+        finally:
+            # ⚠️ **作业收尾：释放渲染器素材**（1.6 GB）—— 嵌入式设备内存很贵，
+            # 作业之间不该常驻。正常结束时最后一段已经带 ``release_after=True``
+            # 就地释放过了，这里再调一次是**幂等**的；异常收尾（按停 / 出错）
+            # 靠它把缓存里的渲染器清掉。
+            try:
+                self._release_renderer()
+            except Exception as exc:  # noqa: BLE001 —— 释放失败不影响作业结果
+                LOG.debug("digital_human: 作业收尾释放渲染器失败: %s", exc)
 
     def _check_stop(self, job: Job) -> None:
         if self._stop_flag.is_set():
