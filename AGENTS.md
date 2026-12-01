@@ -199,6 +199,23 @@ sudo -n /usr/bin/rknn-smi info -t memory          # 每张卡的 Total / Free
 
 ⇒ 「装得下吗」要按**实测**算，别按估值算。
 
+### ⑤ ⚠️ **视觉定位还没改**（2026-12-01 查清，未动手）
+
+⇒ 「视频目标定位」卡（`video-target-localization`）**仍在解析远端实例**
+（`LocateAnything-3b adopted`，本机没装这个模型）⇒ 与上面的新原则
+**不一致**。查清结论：
+
+| 问题 | 结论 |
+|---|---|
+| **谁在轮询** | `app/core/video/multi_api.py` 的 **WS 状态帧**（1 Hz）调 `detector.snapshot()` ⇒ `registry.get_session(VISION_GROUNDING)` ⇒ 返回**远端**句柄 |
+| **多久一次** | **1 Hz / 每个连着的客户端**（实测 60 s 内 58 次） |
+| **是不是后台残留** | ⚠️ **不是服务端后台线程** —— 是 **`172.16.9.18` 上一个还开着的浏览器 tab**（停在视频目标定位页）**保持着 WS**；服务每次重启它就自动重连（`WebSocket /api/video-target-localization/ws [accepted]` 一次服务重启一次） |
+| **有没有真在用对端算力** | **此刻没有**：`detector.enabled=false`、`session.state=idle`、`channels=0`、`vlm.running=false`、`total_frames=0` ⇒ **一帧都没发给对端**，这 1 Hz 只是**探活**（问「这个能力有没有实例」） |
+| ⚠️ **但真跑起来就会用** | `detector_base.py` 的 **frame infer 路径**用的是 `get_session(_required_cap)`（**没带** `include_remote=False`）⇒ 用户一旦真的在那一页做检测，**帧就发到对端的 LocateAnything** ⇒ **那才是真的「用远端设备的服务」** |
+
+⇒ **本轮按用户决定：只查清、暂不改**（改了会让「视频目标定位」页在本机
+没有该模型时直接不可用）⇒ 记在这里，别忘了。
+
 ---
 
 ## 配音导出（`qwen3-asr` 卡「含音轨的视频」/「音频文件」）的**耗时**
