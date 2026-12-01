@@ -85,8 +85,20 @@ async def main() -> int:
         snap = _post("/prompt", {"prompts": [args.query], "rr_interval": 0})
         if snap.get("session_ready"):
             break
-        print("   ", (snap.get("detail") or snap.get("error")
-                      or "等待模型加载…")[:90])
+        detail = (snap.get("detail") or snap.get("error")
+                  or "等待模型加载…")[:200]
+        print("   ", detail)
+        # ⚠️⚠️ **本机没有该模型**（2026-12-01 视觉链改本机-only 之后）
+        # ⇒ 等再久也不会来 ⇒ **别干等 3 分钟**，说清楚就退出。
+        # ⇒ 典型文案：「功能未启用: swcap_vision_grounding（本机没有该模型；
+        #   远端有 1 个（LocateAnything-3b），但按规则**不使用远端实例**）」
+        if ("本机没有该模型" in detail
+                or "不使用远端实例" in detail
+                or "功能未启用" in detail):
+            print("❌ 本机没有 LocateAnything-3b ⇒ 按「不用远端设备的服务」"
+                  "的规矩不能借对端的 ⇒ 本脚本无法复验")
+            print("   （要复验就在**本机**装/启用 LocateAnything-3b）")
+            return 2
         await asyncio.sleep(3)
     print("session_ready:", snap.get("session_ready"))
     if not snap.get("session_ready"):

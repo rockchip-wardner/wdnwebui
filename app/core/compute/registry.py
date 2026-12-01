@@ -5506,6 +5506,11 @@ class ComputeRegistry:
         「功能未启用」⇒ 调用方**不会**在毫不知情的情况下把活甩给对端。
         ⇒ **TTS 走这条**（见 ``cards/tts/service.py::_resolve_session``）：
         语音必须本机出（PCM 走网络 ⇒ 又慢又不稳，而且**要用远端设备的服务**）。
+        ⇒ **视频推理也走这条**（见 ``detector_base.py`` 的 frame infer）：
+        帧是用户的画面，**不该**发给别的板子。
+        ⚠️ 抛错时**会说清「远端其实有，但按规则不用」**（见
+        :meth:`_disabled_reason`）⇒ 用户一眼知道是「本机没装」而不是
+        「服务坏了」。
         """
         handles = self.list_sessions(capability_type,
                                      include_remote=include_remote)
@@ -5514,7 +5519,9 @@ class ComputeRegistry:
         if replica is not None:
             handles = [h for h in handles if h.replica == replica]
         if not handles:
-            raise RuntimeError(f"功能未启用: {capability_type}")
+            raise RuntimeError(
+                self._disabled_reason(capability_type,
+                                       include_remote=include_remote))
         chosen = handles[0]
         LOG.info(
             "get_session(%s): %s instance %s %s (npu=%s replica=%s pid=%s)",
@@ -5525,7 +5532,8 @@ class ComputeRegistry:
         return chosen.session
 
     def get_session_for_model(self, capability_type: str, model_id: str,
-                               npu_index: Optional[int] = None) -> Any:
+                               npu_index: Optional[int] = None,
+                               include_remote: bool = True) -> Any:
         """Return the ``LLMRPCSession`` for one running instance matching
         ``capability_type`` **and** ``model_id`` (optionally pinned to a
         card).
@@ -5538,17 +5546,24 @@ class ComputeRegistry:
         (本机优先, then ascending 卡号). When you need to present the
         choices rather than pick one, enumerate with :meth:`list_sessions`.
 
+        ⚠️⚠️ **``include_remote``**（2026-12-01 加，与 ``get_session``
+        同一把开关）—— 传 ``False`` ⇒ **只认本机实例** ⇒ 本机没有就抛
+        「功能未启用」⇒ **绝不**把活甩给对端板子。
+        ⇒ 视频推理链走这条（见 ``detector_base.py`` 的 frame infer）——
+        帧是用户的画面，**不该**发给别的板子。
+
         Raises ``RuntimeError`` if no running instance matches.
         """
         handles = self.list_sessions(capability_type,
-                                         include_remote=True,
+                                         include_remote=include_remote,
                                          model_id=model_id)
         if npu_index is not None:
             handles = [h for h in handles if h.npu_index == npu_index]
         if not handles:
             raise RuntimeError(
-                f"功能未启用: {capability_type} (model_id={model_id!r} "
-                f"未在 running 实例中找到)")
+                self._disabled_reason(capability_type,
+                                       include_remote=include_remote,
+                                       model_id=model_id))
         chosen = handles[0]
         LOG.info(
             "get_session_for_model(%s, %s, npu=%s): %s instance %s (pid=%s)",
@@ -5556,6 +5571,39 @@ class ComputeRegistry:
             "REMOTE" if chosen.is_remote else "LOCAL",
             chosen.source, chosen.pid)
         return chosen.session
+
+    def _disabled_reason(self, capability_type: str, *,
+                          include_remote: bool,
+                          model_id: Optional[str] = None) -> str:
+        """「功能未启用」的**人话**——尤其要说清「远端有，但按规则不用」。
+
+        ⚠️ **为什么需要它**（2026-12-01）—— 视觉定位那条路改成本机-only
+        之后，用户看到的若是干巴巴的「功能未启用: swcap_vision_grounding」
+        ⇒ 他会以为模型没装、或者服务坏了。
+        ⇒ 实际是「本机没这个模型，**远端有**，但按「不用远端设备的服务」
+        的规矩不借」⇒ 把这句话直接说出来。
+
+        ⇒ 只在**确实存在远端实例**时才加这句 ⇒ 别把普通「没装模型」
+        的情况说成远端问题。
+        """
+        base = f"功能未启用: {capability_type}"
+        if model_id:
+            base += f" (model_id={model_id!r} 未在 running 实例中找到)"
+        if include_remote:
+            return base
+        # 只许本机 ⇒ 看看是不是「远端其实有」⇒ 是就把话说清楚。
+        try:
+            remote = [h for h in self.list_sessions(
+                capability_type, include_remote=True, model_id=model_id)
+                if h.is_remote]
+        except Exception:  # noqa: BLE001 — 诊断不该把调用点带崩
+            remote = []
+        if remote:
+            models = sorted({h.model_id for h in remote})
+            return (f"{base}（本机没有该模型；远端有 "
+                    f"{len(remote)} 个（{', '.join(models)}），"
+                    f"但按规则**不使用远端实例**）")
+        return base
 
     def _list_running_covering(self, wanted: set[str]) -> list[dict]:
         """Running instances whose ``capability_types`` contain **all** of ``wanted``.

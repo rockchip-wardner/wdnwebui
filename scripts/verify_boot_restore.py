@@ -116,8 +116,13 @@ class _FakeRegistry:
     def __init__(self, ready: bool, pending=()):
         self._ready = ready
         self._pending = list(pending)
+        #: 记下 ``get_session`` 被调用时带的 ``include_remote`` ⇒
+        #: 断言「就绪探针也只认本机」（2026-12-01 视觉链改本机-only）。
+        self.include_remote_seen: list = []
 
-    def get_session(self, cap):
+    def get_session(self, cap, npu_index=None, replica=None,
+                    include_remote=True):
+        self.include_remote_seen.append(include_remote)
         if self._ready:
             return object()
         raise RuntimeError(f"功能未启用: {cap}")
@@ -161,8 +166,16 @@ class _FakeDetector:
         return []
 
 
+#: 最近一次 ``snap_with`` 用的假 registry ⇒ 用来断言
+#: 「就绪探针也只认本机」（2026-12-01 视觉链改本机-only）。
+_LAST_FAKE = None
+
+
 def snap_with(ready: bool, pending=(), capability=CAP):
-    registry_mod.get_registry = lambda: _FakeRegistry(ready, pending)
+    global _LAST_FAKE
+    fake = _FakeRegistry(ready, pending)
+    _LAST_FAKE = fake
+    registry_mod.get_registry = lambda: fake
     try:
         return _FakeDetector(capability).snapshot()
     finally:
@@ -190,6 +203,13 @@ check("真的没这个能力 → model_loading=False（前端走错误分支，�
       s_absent.get("model_loading") is False)
 check("真的没这个能力 → 保留原 init_error 语义",
       "功能未启用" in (s_absent.get("init_error") or ""))
+
+# ⚠️⚠️ **就绪探针也只认本机**（2026-12-01 视觉链改本机-only）——
+# ⇒ 否则页面会显示「就绪」（因为 peer 有这个模型）然后每一帧都失败。
+check("就绪探针用 include_remote=False（不查远端）",
+      bool(_LAST_FAKE.include_remote_seen)
+      and all(v is False for v in _LAST_FAKE.include_remote_seen),
+      str(_LAST_FAKE.include_remote_seen))
 
 
 # ══════════════════════════════════════════════════════════════════════════

@@ -1330,7 +1330,13 @@ class WdnaiDetector:
         registry = get_registry()
         capability = self._required_capability()
         try:
-            sess = registry.get_session(capability)
+            # ⚠️⚠️ **只许本机**（2026-12-01）—— 与 frame infer 路径**同一把
+            # 开关** ⇒ 探测到的就是「真能干活的那个」。
+            #
+            # ⇒ 否则会出现最难懂的那种状态：页面显示「就绪」，
+            #   用户一点开始，每一帧都失败（因为推理只认本机）。
+            # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」。
+            sess = registry.get_session(capability, include_remote=False)
             session_ready = sess is not None
             session_error = ""
         except RuntimeError as e:
@@ -1372,6 +1378,12 @@ class WdnaiDetector:
                 for inst in registry.list_with_source():
                     caps = inst.get("capability_types") or []
                     if SoftwareCapability.VISION_CHAT not in caps:
+                        continue
+                    # ⚠️⚠️ **只认本机**（2026-12-01）—— 推理路径只认本机
+                    # ⇒ 尺寸下拉框也得只列**本机**实例的尺寸 ⇒ 否则用户会
+                    # 选到一个「只有对端有」的尺寸，本机根本跑不了。
+                    # （判据见 ``registry._is_local_instance``。）
+                    if inst.get("_source") not in ("spawned", "adopted_local"):
                         continue
                     raw = inst.get("available_image_sizes") or []
                     if isinstance(raw, list):
@@ -1450,7 +1462,11 @@ class WdnaiDetector:
             if not isinstance(model_id, str) or not model_id.strip():
                 raise ValueError(f"model_id 必须是字符串或 None: {model_id!r}")
             try:
-                registry.get_session_for_model(SoftwareCapability.VISION_CHAT, model_id)
+                # ⚠️⚠️ **只许本机**（2026-12-01）—— 用户在下拉框里选的
+                # 若是**对端**的实例，点「开始」就失败（别跑到一半才发现）。
+                registry.get_session_for_model(SoftwareCapability.VISION_CHAT,
+                                               model_id,
+                                               include_remote=False)
             except RuntimeError:
                 raise
             # 记录选中的 model_id，``_infer_sync`` 取 proxy 时再次校验
@@ -1552,7 +1568,11 @@ class WdnaiDetector:
         # "功能未启用: ..."。
         from app.core.compute.registry import get_registry
         try:
-            get_registry().get_session(self._required_capability())
+            # ⚠️⚠️ **只许本机**（2026-12-01）—— 与 frame infer / snapshot
+            # **同一把开关** ⇒ 点「开始」时就失败，别等到每帧都失败。
+            # ⇒ 报错文案会说清「本机没有该模型；远端有，但按规则不用」。
+            get_registry().get_session(self._required_capability(),
+                                       include_remote=False)
         except RuntimeError as e:
             raise RuntimeError(str(e))
         # 工具依赖的 capability 校验（双层防护第二层）
@@ -1560,7 +1580,8 @@ class WdnaiDetector:
             spec = reg.get(key)
             if spec.requires_capability:
                 try:
-                    get_registry().get_session(spec.requires_capability)
+                    get_registry().get_session(spec.requires_capability,
+                                               include_remote=False)
                 except RuntimeError as e:
                     raise RuntimeError(str(e)) from e
         # 解析要跑的实例清单 → 逐个校验 running + 暴露 capability。缺省/空 =
@@ -1590,8 +1611,11 @@ class WdnaiDetector:
                         f"models 含重复实例 model_id={mid!r} npu_index={npu!r}")
                 seen_pins.add(key)
                 # 提前探一次：start 早失败好过跑起来之后每帧才发现「功能未启用」。
+                # ⚠️⚠️ **只许本机**（2026-12-01）—— 钉死的实例若是**对端**的，
+                # 同样在 start 就失败（帧不外发）。
                 registry.get_session_for_model(
-                    self._required_capability(), mid.strip(), npu)
+                    self._required_capability(), mid.strip(), npu,
+                    include_remote=False)
                 pins.append({"model_id": mid.strip(), "npu_index": npu})
         else:
             # 单实例路径：model_id 已在上面校验过 running；没给就自动挑。
@@ -1927,16 +1951,27 @@ judge_score: Optional[float] = None,
             # detector 的类型，模块顶层双向 import 会成环。
             from app.core.compute.registry import get_registry
             _registry = get_registry()
+            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）。
+            #
+            # ⇒ ``include_remote=False`` ⇒ 本机没有该模型就**报错**，
+            # **绝不**把用户的帧发给对端板子。
+            #
+            # ⇒ **为什么这条特别重要**：帧是**用户的画面**（摄像头/视频），
+            # 而且是**逐帧**发的 ⇒ 发到 peer 就等于把现场画面送到别的机器
+            # 上算（跨机还多一跳网络，延迟与丢帧都更差）。
+            # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」
+            #   （见 ``registry._disabled_reason``）。
             if pin:
                 # slot 钉死的实例：同一 worker 进程的句柄不可重入，K 条线程
                 # 挤一个实例等于串行。
                 sess = _registry.get_session_for_model(
-                    _required_cap, pin[0], pin[1])
+                    _required_cap, pin[0], pin[1], include_remote=False)
             elif self._chosen_model_id:
                 sess = _registry.get_session_for_model(
-                    _required_cap, self._chosen_model_id)
+                    _required_cap, self._chosen_model_id, include_remote=False)
             else:
-                sess = _registry.get_session(_required_cap)
+                sess = _registry.get_session(_required_cap,
+                                              include_remote=False)
         except RuntimeError as e:
             LOG.warning(
                 "frame infer: capability disabled (%s): %s",
