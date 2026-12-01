@@ -161,16 +161,23 @@ def is_avatar_dir(path: Path) -> bool:
 DROP_ON_EXTRACT = frozenset({"net.pth"})
 #: 解压时丢弃的**目录**（相对素材包根）。
 #:
-#: ⚠️ ``ref_frames/`` **不再丢弃**（2026-11-27 改）。
+#: ⚠️ ``ref_frames/`` **必须保留**（2026-12-01 再次确认）。
 #:
-#: 以前这里丢的是官方 ``ref_frames/``，改用从 ``bg_video.mp4`` 同帧重裁的
-#: ``ref_frames_bg/``。实测那样**嘴张不开**：decoder 是 AdaIN 调制，隐特征
-#: 里带的「嘴是闭着」的先验会压制嘴型参数（实测口腔暗像素 2402~3209）；
-#: 官方 ``ref_frames/`` 的参考帧嘴本来就是张开的，同样的参数能到 4249~4985。
+#: 历史（2026-11-27 ~ 11-30）：这里曾经丢官方 ``ref_frames/``，改用从
+#: ``bg_video.mp4`` 同帧重裁的 ``ref_frames_bg/``，理由是「官方参考帧是另一段
+#: 视频裁的，不同源 ⇒ 贴回脸缘有接缝」。
 #:
-#: 官方参考帧与 ``bg_video.mp4`` 是**同一段视频的邻近帧**（脸型/位置一致，
-#: 只是表情不同），所以「脸缘接缝」本来就不大；再加上贴图现在走**嘴部蒙版**
-#: （只贴动的嘴部、保留背景清晰的脸），接缝问题不用靠换参考帧来躲。
+#: 2026-12-01 拿到**官方 demo 源码**（``/datasets/lite-avatar/lite_avatar.py``）
+#: 之后这个前提被推翻 ——
+#:
+#: * 官方 ``load_data`` 读的就是 ``ref_frames/ref_{ii:05d}.jpg``，
+#:   推理时 ``ref_img_list[bg_frame_id]`` 与背景帧按**索引**配对；
+#: * 官方素材里 ``ref_frames/`` 与 ``bg_video.mp4`` **本来就不是同源的**
+#:   （实测官方 sample_data：帧号差 j−i 中位 +32，且没有任何一帧能对上）；
+#: * 官方自己的合成是**整张脸**按 ``merge_mask`` 替换 —— 根本不存在
+#:   「贴图和背景脸对不上 ⇒ 脸缘接缝」这个问题（整张脸都被换掉了）。
+#:
+#: ⇒ 现在整条渲染链路都按官方口径走，``ref_frames/`` 是**必需素材**。
 DROP_DIRS_ON_EXTRACT = frozenset()
 
 
@@ -463,6 +470,13 @@ class AvatarRegistry:
         missing = [f for f in RUNTIME_FILES if not (avatar_dir / f).is_file()]
         if not (avatar_dir / decoder_rknn_name()).is_file():
             missing.append(decoder_rknn_name())
+        # ⚠️ **官方口径下 ``ref_frames/`` 是必需素材** —— latent 就取自这里
+        # （官方 demo 的 ``load_data`` 读 ``ref_frames/ref_{ii:05d}.jpg``）。
+        # 缺了要么渲染直接失败，要么静默退回到同源重裁的 ``ref_frames_bg/``
+        # （= 偏离官方口径）—— 两种都不好 ⇒ 直接报「未就绪」。
+        ref_dir = avatar_dir / "ref_frames"
+        if not ref_dir.is_dir() or not any(ref_dir.glob("ref_*.jpg")):
+            missing.append("ref_frames/")
         return missing
 
     def _npu_ready(self, avatar_id: str) -> bool:
@@ -651,9 +665,8 @@ class AvatarRegistry:
                         # 不落盘，免得模型目录里堆用不上的东西。
                         if rel.name in DROP_ON_EXTRACT:
                             continue
-                        # ``ref_frames/`` —— 官方参考帧，**另一段视频**裁的，
-                        # 不同源（跟 bg_video.mp4 同号帧 20% 像素对不上），
-                        # 贴回去脸缘会有接缝。同源那份引擎自己重裁。
+                        # ``ref_frames/`` —— 官方参考帧，**官方口径下必需**
+                        # （latent 就取自这里，见 ``DROP_DIRS_ON_EXTRACT``）。
                         if len(rel.parts) > 1 and rel.parts[0] in DROP_DIRS_ON_EXTRACT:
                             continue
                         dest = extract_dir / rel
@@ -664,9 +677,8 @@ class AvatarRegistry:
                 missing = [f for f in REQUIRED_FILES if not (extract_dir / f).is_file()]
                 if missing:
                     raise AvatarError("素材包不完整，缺少: {}".format(", ".join(missing)))
-                # 官方 ref_frames/ 是**另一段视频**裁的（不同源），引擎用不上 ——
-                # 解压时已丢弃（见 DROP_ON_EXTRACT）。同源参考帧由引擎在首次
-                # 加载时从 bg_video.mp4 重裁，所以这里要校验的是背景视频。
+                # 官方 ``ref_frames/`` 是 **latent 的来源**（官方口径）——
+                # 解压时必须保留（见 ``DROP_DIRS_ON_EXTRACT``）。
                 if not (extract_dir / "bg_video.mp4").is_file():
                     raise AvatarError("素材包缺少 bg_video.mp4")
 
