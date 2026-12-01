@@ -976,7 +976,9 @@
       form.append("avatar", state.avatarId);
     }
     if (el.stride) {
-      form.append("stride", el.stride.value || "3");
+      // ⚠️ **值是「步长」不是帧率** —— 步长 = 源帧率(30) / 输出帧率：
+      // 1.25 = 24 fps、2 = 15 fps、1 = 30 fps。可以是小数，别写成整数。
+      form.append("stride", el.stride.value || "1.25");
     }
     if (el.language) {
       form.append("language", el.language.value || "auto");

@@ -25,7 +25,7 @@
         {
           "id": "dh-stride", "ui_key": "stride", "label": "输出帧率", "type": "select",
           "options": [
-            { "value": "3", "label": "10 fps 流式（边合成边播）", "selected": true },
+            { "value": "1.25", "label": "24 fps 流式（边合成边播）", "selected": true },
             { "value": "2", "label": "15 fps 均衡" },
             { "value": "1", "label": "30 fps 清晰" }
           ]

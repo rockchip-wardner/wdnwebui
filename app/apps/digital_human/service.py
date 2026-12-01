@@ -98,24 +98,29 @@ MIN_SEGMENT_SEC = 3.0
 #: 同时这也是「画面能追到音频前面」的保证：攒够 1.8 秒画面才开始放 ⇒
 #: 后面每段渲染比 TTS 快 16% ⇒ 缓冲只会越来越大。
 STREAM_START_BUFFER_SEC = 1.5
-#: 流式模式的默认抽帧步长（3 = 嘴型 30 fps → 画面 10 fps）。
+#: 流式模式的默认抽帧步长（1.25 = 嘴型 30 fps → 画面 **24 fps**）。
 #:
-#: 为什么不是 15 fps：渲染必须比 TTS（1:1 实时）快，画面才追得上声音。
-#: 实测（``dh-diagnose/measure_segment_cost.py``，板载 NPU 实测）：
+#: **步长 = 源帧率 / 输出帧率**（源是 30 fps 的嘴型参数）。
 #:
-#: ==========  =======  ==================  ==============
-#: 分段          stride   渲染耗时/音频秒      开播滞后
-#: ==========  =======  ==================  ==============
-#: 3 s          2        1.077 s             —— 追不上
-#: 3 s          3        0.801 s             3.8 s
-#: 6 s          3        0.780 s             7.2 s
-#: 9 s          3        0.712 s            10.3 s
-#: ==========  =======  ==================  ==============
+#: 为什么是 24 而不是 30：渲染必须比 TTS（1:1 实时）快，画面才追得上声音。
+#: 板端实测（并行解码后）：渲染吞吐 **44 fps**，每音频秒另有 ~0.23 s 的
+#: 特征+嘴型固定开销 ⇒
 #:
-#: ⇒ **stride 3（10 fps）**：渲染比 TTS 快 25%（追得上）。
-#: 15 fps 在任何段长下都追不上（单帧 55 ms ⇒ 15 fps 就要 0.83 s/音频秒，
-#: 加上每段固定的特征开销必然超过 1）。
-STREAM_STRIDE = 3
+#: ==========  ========  ==================  ==============
+#: 输出帧率   步长      渲染耗时/音频秒      追得上 TTS？
+#: ==========  ========  ==================  ==============
+#: 15 fps     2         0.34 + 0.23 = 0.57 s  ✓（余量 43%）
+#: 24 fps     1.25      0.55 + 0.23 = 0.78 s  ✓（余量 22%）
+#: 30 fps     1         0.68 + 0.23 = 0.91 s  ✓（余量 9%，紧）
+#: ==========  ========  ==================  ==============
+#:
+#: ⇒ **24 fps** 是「边合成边播」的甜点：追得上、且比 30 fps 多一倍的余量
+#: （段间空档、机器负载抖动都吃得下）。30 fps 留作「清晰」档。
+#:
+#: ⚠️ 早先的默认值是 **3（10 fps）** —— 那是在**单上下文、渲染只有 12 fps**
+#: 的年代：画面必须比 TTS 快才追得上，只能压到 10 fps。并行解码把渲染
+#: 拉到 44 fps 之后，10 fps 就没有意义了（白白丢画质）。
+STREAM_STRIDE = 1.25
 #: 算力页上那张卡的 model id —— 与 ``models/Lite-Avatar/lite-avatar.json``
 #: 的 ``id`` 一致（也就是 manifest 文件名的主干）。
 COMPUTE_MODEL_ID = "lite-avatar"
@@ -132,7 +137,7 @@ class Job:
     work_dir: Path
     avatar_id: str = ""          # 本次作业用的形象 id
     avatar_name: str = ""        # 形象显示名
-    stride: int = 1              # 渲染抽帧步长（2 = 15 fps）
+    stride: float = 1.0          # 抽帧步长 = 源帧率/输出帧率（1.25 = 24 fps）
     expected_frames: int = 0     # 预计总帧数（渲染途中就能给前端用）
     state: str = "pending"        # pending / running / done / error / stopped
     step: str = ""                # features / mouth / smooth / render
@@ -338,8 +343,9 @@ class DigitalHumanService:
         self._stop_flag = threading.Event()
         self._lock = threading.Lock()
         #: 渲染抽帧步长（2 = 隔帧渲染，嘴型 30fps → 画面 15fps）。
-        self.render_stride = max(1, int(os.environ.get(
-            "WDNAI_AVATAR_RENDER_STRIDE", "1") or 1))
+        #: 抽帧步长（= 源帧率/输出帧率）⇒ 1.25 = 24 fps、2 = 15 fps、1 = 30 fps。
+        self.render_stride = max(1.0, float(os.environ.get(
+            "WDNAI_AVATAR_RENDER_STRIDE", "1.25") or 1.25))
         #: 上一段作业的 worker 回报（耗时 / decoder 后端 …）—— 状态面板用。
         self._last_summary: dict = {}
         self._last_error: str = ""
@@ -531,11 +537,12 @@ class DigitalHumanService:
         return job
 
     def start(self, audio_path: Path, avatar_id: Optional[str] = None,
-              stride: Optional[int] = None) -> Job:
+              stride: Optional[float] = None) -> Job:
         """起一个作业（后台线程跑），立刻返回。
 
         ``avatar_id`` 指定用哪个形象；不给就用默认形象。
-        ``stride`` 渲染抽帧步长（2 = 隔帧渲染，出 15 fps）；不给就用默认值。
+        ``stride`` 抽帧步长（= 源帧率/输出帧率；1.25 = 24 fps、2 = 15 fps）；
+        不给就用默认值。
         """
         avatar_dir = self.avatars.resolve(avatar_id)
         resolved_id = avatar_dir.name
@@ -544,14 +551,14 @@ class DigitalHumanService:
         work_dir.mkdir(parents=True, exist_ok=True)
         job = Job(id=job_id, audio_path=Path(audio_path), work_dir=work_dir,
                   avatar_id=resolved_id, avatar_name=resolved_id,
-                  stride=max(1, int(stride or self.render_stride)))
+                  stride=max(1.0, float(stride or self.render_stride)))
         # 画面帧率 = 源帧率 ÷ 抽帧步长。
         #
         # ⚠️ 必须在**建作业时**就定下来 —— 前端在作业还 running 的时候
         # 就要拿它判断「渲染速度追不追得上播放速度」（追得上才边渲边播）。
         # 早先这里留的是默认值 30，stride=2（15 fps）时前端拿 30 去比
         # 实际出帧速率，永远追不上 ⇒ 边渲边播形同虚设。
-        job.fps = max(1, FPS // max(1, job.stride))
+        job.fps = max(1, int(round(FPS / max(1.0, job.stride))))
         with self._lock:
             self._jobs[job_id] = job
             self._current = job_id
@@ -610,7 +617,7 @@ class DigitalHumanService:
     # 流式作业（边合成边渲染）
     # ------------------------------------------------------------------ #
     def start_text(self, text: str, avatar_id: Optional[str] = None,
-                   stride: Optional[int] = None, *, language: str = "auto",
+                   stride: Optional[float] = None, *, language: str = "auto",
                    volume: float = 0.1, speaker: str = "",
                    ref_speaker: str = "") -> Job:
         """起一个**流式**作业：后端驱动 TTS，语音一段段出来、一段段渲染。
@@ -637,11 +644,11 @@ class DigitalHumanService:
         job_id = uuid.uuid4().hex[:12]
         work_dir = jobs_root() / job_id
         work_dir.mkdir(parents=True, exist_ok=True)
-        step = max(1, int(stride or STREAM_STRIDE))
+        step = max(1.0, float(stride or STREAM_STRIDE))
         job = Job(id=job_id, audio_path=work_dir / "speech.wav",
                   work_dir=work_dir, avatar_id=avatar_dir.name,
                   avatar_name=avatar_dir.name, stride=step, streaming=True)
-        job.fps = max(1, FPS // step)
+        job.fps = max(1, int(round(FPS / max(1.0, step))))
         # 开播门槛：攒够 STREAM_START_BUFFER_SEC 秒的画面再播（段边界的缓冲
         # 才够，画面才追得上声音）。
         job.playable_frames = max(1, int(round(
@@ -1026,7 +1033,7 @@ class DigitalHumanService:
             t0 = time.time()
             pcm, rate, n_ch, width = read_wav_pcm(job.audio_path)
             job.duration_s = (len(pcm) / float(max(1, rate * n_ch * width))) if rate else 0.0
-            job.expected_frames = int(job.duration_s * FPS / max(1, job.stride)) + 1
+            job.expected_frames = int(job.duration_s * job.fps) + 1
             job.timings["decode_ms"] = int((time.time() - t0) * 1000)
             self._check_stop(job)
 
@@ -1129,7 +1136,7 @@ class DigitalHumanService:
             # 画面帧率由 **stride** 决定（stride=2 → 15 fps）。
             # worker summary 里的 fps 是**源**帧率（30），不是画面帧率 ——
             # 直接拿它当画面帧率会让前端按 30 fps 判断「追不追得上」。
-            job.fps = max(1, FPS // max(1, job.stride))
+            job.fps = max(1, int(round(FPS / max(1.0, job.stride))))
             job.width = int(summary.get("width") or 0)
             job.height = int(summary.get("height") or 0)
 

@@ -40,6 +40,33 @@ router = APIRouter(tags=["digital-human"])
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
 ALLOWED_SUFFIXES = (".wav",)
 
+#: 允许的**抽帧步长**（= 源帧率 30 / 输出帧率）。
+#:
+#: * ``1``    ⇒ 30 fps（清晰）
+#: * ``1.25`` ⇒ 24 fps（流式甜点，追得上 TTS）
+#: * ``2``    ⇒ 15 fps（均衡）
+#:
+#: ⚠️ 早先是 ``3``（10 fps）—— 那是在渲染只有 12 fps 的年代，画面必须比
+#: TTS 快才追得上。并行解码把渲染拉到 44 fps 之后，10 fps 纯属浪费画质。
+ALLOWED_STRIDES = (1.0, 1.25, 2.0)
+
+
+def _parse_stride(raw: str | None) -> float | None:
+    """把请求里的 ``stride`` 解析成步长（``None`` = 走默认值）。
+
+    ⚠️ **必须用 ``float``** —— 24 fps 的步长是 ``1.25``，``int("1.25")``
+    会直接抛 ``ValueError``（而且 ``int(1.25)`` 还会静默截成 1 ⇒ 悄悄
+    变成 30 fps）。
+    """
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            400, "stride 只能是 {}".format(
+                " / ".join(str(x) for x in ALLOWED_STRIDES))) from exc
+
 
 def _save_upload(upload: UploadFile) -> Path:
     """把上传的音频落到本卡的 uploads 目录。"""
@@ -162,7 +189,8 @@ async def post_speak(
     """起一次「说话」作业。
 
     ``avatar`` 指定用哪个形象（form 字段；不给就用默认形象）。
-    ``stride`` 渲染抽帧步长（``1`` = 30 fps 清晰，``2`` = 15 fps 更快）。
+    ``stride`` 抽帧步长（= 源帧率/输出帧率）：``1`` = 30 fps、``1.25`` =
+    24 fps、``2`` = 15 fps。
 
     ⚠️ **GET 也收** —— 不是设计，是兜底：实测有浏览器把 ``fetch(url, body)``
     的第二个参数吃掉，请求退化成 GET（服务端回 405 Method Not Allowed，用户只
@@ -191,9 +219,10 @@ async def post_speak(
         raise HTTPException(400, "没有音频（需要上传 wav 或给出设备端路径）")
 
     try:
-        step = int(stride) if stride else None
-        if step is not None and step not in (1, 2):
-            raise HTTPException(400, "stride 只能是 1 或 2")
+        step = _parse_stride(stride)
+        if step is not None and step not in ALLOWED_STRIDES:
+            raise HTTPException(400, "stride 只能是 {}".format(
+                " / ".join(str(x) for x in ALLOWED_STRIDES)))
         job = svc.start(audio, avatar_id=avatar or None, stride=step)
     except AvatarError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -243,9 +272,10 @@ async def post_speak_text(
         raise HTTPException(400, "没有台词（text 不能为空）")
 
     try:
-        step = int(stride) if stride else None
-        if step is not None and step not in (1, 2, 3):
-            raise HTTPException(400, "stride 只能是 1 / 2 / 3")
+        step = _parse_stride(stride)
+        if step is not None and step not in ALLOWED_STRIDES:
+            raise HTTPException(400, "stride 只能是 {}".format(
+                " / ".join(str(x) for x in ALLOWED_STRIDES)))
         try:
             vol = float(volume)
         except (TypeError, ValueError):
