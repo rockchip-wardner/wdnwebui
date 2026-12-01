@@ -181,6 +181,12 @@ token 只从环境变量 `HF_TOKEN` 或 `hf auth login` 的标准落点
   `.cache/*`。
 - **自定义端点 + 请求体关键词** —— 见
   [`HF_SNI_PROXY.md` §3.4 / §3.5](HF_SNI_PROXY.md#34-第三层请求体里的关键词也会被掐2026-11-17-补)。
+- **回读校验别用 tree API** —— `api/models/<repo>/tree/main?recursive=true`
+  **默认只返回 1000 条**（分页截断）。仓里文件一多（实测 Lite-Avatar 6340 个）
+  就会把排在第 1000 条之后的顶层文件报成「Hub 上缺这些文件」—— **假警**，
+  东西其实都在。⇒ 脚本改用 `api/models/<repo>` 的 `siblings`（一次性给全量，
+  无截断），并且拿**本地相对路径全集**去比（原来只比顶层文件名）。
+  ⚠️ 看到这个报错先查 `siblings`，别急着重传。
 
 ### 3.2 路线 B：SSH + git-lfs（不要 token）
 

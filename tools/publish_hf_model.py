@@ -556,17 +556,29 @@ def verify_remote(repo: str, model_dir: Path, endpoint: str,
                      f"远端 {remote.get(name, '-')[:16]}…")
         return 1
 
-    status, tree = http_json(f"{hub_base(endpoint)}/api/models/{repo}/tree/main?recursive=true", token)
-    if status == 200 and isinstance(tree, list):
-        remote_names = {e.get("path") for e in tree if e.get("type") == "file"}
-        local_names = {p.name for p in model_dir.iterdir() if p.is_file()}
+    # 文件清单走 ``api/models/{repo}`` 的 ``siblings`` —— **不要**用
+    # ``api/models/{repo}/tree/main?recursive=true``：那个端点默认**只返回
+    # 1000 条**（分页截断），仓里文件一多就会被误判成「Hub 上缺这些文件」。
+    # 实测 Lite-Avatar 有 6340 个文件，那 6 个顶层文件正好排在第 1000 条之后
+    # ⇒ 报假警。``siblings`` 是一次性给全量，没有截断。
+    status, info = http_json(f"{hub_base(endpoint)}/api/models/{repo}", token)
+    if status == 200 and isinstance(info, dict):
+        remote_names = {s.get("rfilename") for s in info.get("siblings", [])}
+        local_names = {str(p.relative_to(model_dir)).replace(os.sep, "/")
+                       for p in model_dir.rglob("*") if p.is_file()}
         missing = sorted(local_names - remote_names)
         if missing:
-            fail("Hub 上缺这些文件: " + ", ".join(missing))
+            fail("Hub 上缺这些文件: " + ", ".join(missing[:20])
+                 + (" …（共 %d 个）" % len(missing) if len(missing) > 20 else ""))
             return 1
-        ok(f"Hub 上 {len(remote_names)} 个文件，与本地 {len(local_names)} 个一一对应")
+        extra = sorted(remote_names - local_names)
+        if extra:
+            warn("Hub 上多这些文件（本地没有）: " + ", ".join(extra[:20])
+                 + (" …（共 %d 个）" % len(extra) if len(extra) > 20 else ""))
+        ok("Hub 上 %d 个文件，与本地 %d 个一一对应"
+           % (len(remote_names), len(local_names)))
     else:
-        warn(f"取文件树失败（HTTP {status}），跳过清单核对")
+        warn("取文件清单失败（HTTP %s），跳过清单核对" % status)
     return 0
 
 
