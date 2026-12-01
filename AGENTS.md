@@ -163,17 +163,24 @@ sudo bash scripts/test_volume.sh show      # 只看当前值
 * **不动** ⇒ 不调对端的 HTTP、不启停对端的实例、不在对端上跑命令。
 * **不用** ⇒ 本机的功能**不许**把活甩给对端（哪怕对端更快）。
 
-### ② 代码上怎么落（**TTS 已经是「只许本机」**）
+### ② 代码上怎么落（**已全仓落地**）
 
-* `registry.get_session(cap, ..., include_remote=False)` —— 新增开关
+* `registry.get_session(cap, ..., include_remote=False)` —— 开关
   ⇒ 传 `False` 就**绝不**返回对端实例 ⇒ 本机没有就抛「功能未启用」。
-* **TTS 全链走 `include_remote=False`**（`cards/tts/service.py::
-  _resolve_session`）⇒ 语音生成卡 / 同传 / 数字人 / 配音导出**一律本机出声**。
+* `registry.get_session_for_model(..., include_remote=False)` —— 同上
+  （2026-12-01 加的形参，默认 `True` ⇒ 其它调用方行为不变）。
+* ✅ **全仓凡是「把用户的数据送进模型」的地方都走这把开关**（2026-12-01
+  落地，详见 ⑤ 节）⇒ **视频帧 / 麦克风音频 / 图片 / 聊天文本 / 译文 /
+  数字人形象**一律**不外发**。
+* ⇒ **TTS 全链**（`cards/tts/service.py::_resolve_session`）也一样：
+  语音生成卡 / 同传 / 数字人 / 配音导出**一律本机出声**。
   ⇒ 这跟老文档里「语音必须本机出」（PCM 走网络又慢又不稳）一致，现在
   **由代码强制**，不再靠调用方自觉。
 * ⇒ **配音导出以前会悄悄借对端的算力**（`_wait_local_tts` 超时后
   `get_session()` 可能拿到 peer）—— 2026-12-01 已堵上：现在本机没有 TTS
   就**报错**，不借。
+* ⇒ **回归护栏**：`scripts/verify_local_only.py` 的 **D 段**用 AST 扫
+  `app/` + **全部**插件仓 ⇒ 任何新增的 session 解析漏带开关都会红。
 
 ### ③ ⚠️ `rknn-smi` / `rknn3_startup` 是**本机**的，但别乱跑
 
@@ -227,30 +234,59 @@ sudo -n /usr/bin/rknn-smi info -t memory          # 每张卡的 Total / Free
   「本机没有该模型；远端有 N 个（X），但按规则**不使用远端实例**」
   ⇒ 用户一眼知道是「本机没装」而不是「服务坏了」。
 
+#### ✅ 改完的结果（2026-12-01：全仓统一「只许本机」）
+
+⇒ 用户拍板「要一并改」⇒ **不只是视觉定位**，凡是把**用户的数据**送进
+模型的地方全部统一 `include_remote=False`：
+
+| 送出去的数据 | 位置（宿主 / 插件） |
+|---|---|
+| **视频帧** | `app/core/llm/detector_base.py`（视觉定位 / 视频目标检测 / 音视频描述）｜`app/core/video/search.py`（视频内容检索）｜`app/core/depth/depth_detector.py`（深度估计）｜`app/system/im_bridge/video_manager.py`（微信视频检索）｜插件 `video-analyzer/cards/class_analyzer/` |
+| **麦克风 / 音频文件** | 插件 `audio-chat/cards/qwen3_asr/service.py`（ASR）｜`app/core/audio/multi_session.py`（音频分析 / omni）｜`app/system/im_bridge/llm.py`（微信）｜插件 `video-analyzer/cards/audio_analysis/`｜插件 `hdmi-processor/cards/usb_hid/agent.py` |
+| **图片** | 插件 `media-generator/cards/{image_editor,media_generator}/service.py` |
+| **聊天 / 待审文本** | 插件 `audio-chat/cards/text_chat/service.py`｜`audio-chat/cards/content_review/service.py`｜`app/system/im_bridge/llm.py`（微信对话）｜`app/core/translate/npu_provider.py`（译文） |
+| **数字人形象** | `app/apps/digital_human/service.py` |
+
+⇒ 另外**所有「就绪探针 / 工具暴露面」**也同步改成只认本机
+（`detector_base.snapshot()`、`depth_detector.snapshot()`、`start()`、
+`tools/registry.py`、`chat/agent.py`、`registry.py` 的工具列表、
+`tts_alert.py`、`tts/service.py::_probe_capability_ready` …）
+⇒ 否则会出现「页面说**就绪**、一点就失败」。
+
+#### ⚠️ 报错文案现在会**说清该怎么办**
+
+```
+功能未启用: swcap_vision_grounding（本机没有**正在运行**的该模型；
+远端有 1 个（LocateAnything-3b），但按规则**不使用远端实例**）
+ —— 本机已装 LocateAnything-3b，在**算力页**启用它即可
+```
+
+⇒ 「本机没**跑**」≠「本机没**装**」⇒ 最后那句直接告诉用户去哪儿点。
+
 #### ⚠️ 后果（本机现状）
 
-* 本机**没有任何视觉实例**（只有 `qwen3-asr` / `qwen3-tts` / `hy-mt-1-5`）
-  ⇒ 「视频目标定位」页现在会**明确报「功能未启用」**，**不再借对端**。
-  ⇒ 要用这一页 ⇒ **在本机装/启用 LocateAnything-3b**。
-* `swcap_vision_chat`（视频目标检测 / 音视频描述）**本机远端都没有**
-  ⇒ 那两页本来也用不了（模型 `qwen3.5-vl-4b` 已装但没起）。
+* 本机**装齐了全部模型**（只是没全启起来）⇒ **不是永久不可用**：
+  在**算力页**启用对应模型即可恢复。
+  | 卡片 | 需要启用的本机模型 |
+  |---|---|
+  | 视频目标定位 | `LocateAnything-3b`（3500 MB 量级，**npu1 装不下**） |
+  | 视频深度估计 | `DepthAnythingV3` |
+  | 视频内容检索 / 微信视频检索 | `qwen3-vl-embedding-2b` |
+  | 文本对话 / 微信对话 / 视频目标检测 / 音视频描述 | `qwen3.5-vl-4b`（**3500 MB**） |
+  | 音频分析 / omni | 音频 chat 模型（本机**没装**） |
+  | 图像编辑 / 图像生成 | 对应模型 |
+* ⚠️ **显存账**：npu0 现在是 ASR(2048) + 翻译(2267) = 4315 MB，
+  npu1 是 TTS(1942) ⇒ **两卡都塞不下 3500 MB 的 `qwen3.5-vl-4b`**
+  ⇒ 要启用它得先挪走一个模型（**别**手改 `config.jsonc`，走算力页）。
 
 #### 回归
 
-`scripts/verify_vision_local_only.py`（**新增**，29 条，不占 NPU）：
-注册表层（只许本机 ⇒ 抛错 + 文案）／detector 层（**远端 session 一次都
-没被调用**）／源码级护栏（AST 扫 `detector_base` 里**每个**
-`get_session*` 调用都带 `include_remote=False`）。
-
-⚠️ **还没改的同类路径**（本轮按用户指示只动「视觉定位」）：
-
-| 路径 | 现状 |
-|---|---|
-| `app/core/video/search.py:758`（**视频内容检索**） | 用 `swcap_vision_embedding` ⇒ 现在解析到**远端**的 `qwen3-vl-embedding-2b` ⇒ **帧仍然会发给对端** |
-| `app/core/depth/depth_detector.py`（**视频深度估计**） | 独立的 `DepthDetector` 类 ⇒ `get_session(capability)` **没有** `include_remote=False` ⇒ 同上 |
-| `app/core/audio/multi_session.py`（**音频分析 / omni**） | `get_session_for_model(AUDIO_CHAT)` ⇒ 同上 |
-
-⇒ 这三条**要改就跟用户说一声**（改了会让对应卡片在本机没模型时不可用）。
+`scripts/verify_local_only.py`（**改名 + 扩展**，40 条，不占 NPU）：
+A 注册表层（只许本机 ⇒ 抛错 + 文案）／B detector 行为层（**远端 session
+一次都没被调用**）／C `detector_base` 源码护栏／
+D **全仓护栏**（AST 扫 `app/` + **全部**插件仓 ⇒ 每个 registry 的
+`get_session*` / `list_sessions` 都必须显式带 `include_remote=False`，
+只有 **TTS 单例**两处例外）⇒ **以后新增调用点漏加开关会被挡下**。
 
 ---
 
