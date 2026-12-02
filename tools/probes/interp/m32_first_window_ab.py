@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import ssl
+import sys
 import time
 import urllib.request
 
@@ -45,8 +46,10 @@ TEXT = ("嗯嗯哦对了当然了 当我开始听他的声音时他甚至还没�
         "但在他的独奏作品中他的表现并不出色不过当他开始为其他人创作音乐时"
         "他的表现却非常出色 ") * 3
 
-#: 要对比的首窗帧数。
+#: 要对比的首窗帧数（可用命令行覆盖：``m32_first_window_ab.py 25 18 12``）。
 CASES = (25, 12)
+if [a for a in sys.argv[1:] if a.isdigit()]:
+    CASES = tuple(int(a) for a in sys.argv[1:] if a.isdigit())
 
 
 def _req(path: str, payload=None, method=None, timeout=180):
