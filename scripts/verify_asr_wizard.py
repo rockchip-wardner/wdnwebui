@@ -2812,12 +2812,20 @@ def verify_restore(page, shot_dir: Path) -> None:
         #
         # ⚠️ **单行文字框不藏**（U18 的契约：切回文件页签要还能看到结果）
         # —— 真正要挡住的是「画到画面上」的那两处：视频字幕 + 转写框。
+        #
+        # ⚠️⚠️ **契约变了**（2026-12-02 用户要求：「三个来源的『实时结果』
+        #    **相互独立显示**」）—— 视频页签现在**永远有自己那个转写框**
+        #    （哪怕还没识别、里面是空的）⇒ 判据从「框必须藏起来」改成
+        #    **「框在，但里面不能有别的来源的内容」**。
         page.click('#asr-source-tabs .asr-source-tab[data-source=video]')
         page.wait_for_timeout(900)
         v_state = _state()
         check("U19 切到视频页签后，音频文件的轮次没被画进转写框（不串线）",
-              v_state["trHidden"] is True and v_state["trRows"] == 0,
+              v_state["trHidden"] is False and v_state["trRows"] == 0,
               f"hidden={v_state['trHidden']} rows={v_state['trRows']}")
+        check("U19 切到视频页签后，视频自己的转写框在（三个来源各自独立）",
+              v_state["trHidden"] is False,
+              f"hidden={v_state['trHidden']}")
         sub_after = page.evaluate(
             """() => (document.getElementById('asr-video-sub')
                     .textContent || '').trim()""")
