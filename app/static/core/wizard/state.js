@@ -775,6 +775,14 @@
         card2.appendChild(row);
       });
     }
+    // 单卡自动降级（single_card_drop）：同样要让用户看到被关掉的能力。
+    if (singleOn && (single.dropCaps || []).length) {
+      single.dropCaps.forEach((cap) => {
+        const row = _ce("div", WIZARD_NS + "env-row " + WIZARD_NS + "env-off");
+        row.textContent = "— " + cap + "（单卡下未启用）";
+        card2.appendChild(row);
+      });
+    }
     if (!swRequired.length) {
       card2.appendChild(_envNoReqRow("本应用不依赖模型 / 软件能力"));
     }
@@ -1131,12 +1139,34 @@
   // 返回 null = 双卡（或探测失败）→ 调用方保持原路径，行为逐字不变。
   function _planSingleCard(cfg, app, envCheck) {
     if (!envCheck || envCheck.cardCount !== 1) return null;
-    const declared = Object.keys(cfg.swcap_to_model || {});
+    // 单卡自动降级：``single_card_drop`` 里的能力**整组**丢弃（组 = 一个
+    // 模型）。与 ``single_card_pick`` 的区别 —— pick 让用户二选一，drop
+    // 是自动放弃，用于「双卡才有、单卡用不到」的增强型依赖（课堂分析的
+    // LocateAnything 就是这样：双卡做定位增强，单卡只用 embedding）。
+    const dropSet = new Set(
+      Array.isArray(cfg.single_card_drop) ? cfg.single_card_drop : []);
+    let planCfg = cfg;
+    const dropCaps = [];
+    if (dropSet.size) {
+      const keptMap = {};
+      const dropped = new Set();
+      for (const [cap, m] of Object.entries(cfg.swcap_to_model || {})) {
+        const groupCaps = _groupOf(cfg, cap);
+        if (groupCaps.some((c) => dropSet.has(c))) {
+          groupCaps.forEach((c) => dropped.add(c));
+        } else if (!(cap in keptMap)) {
+          keptMap[cap] = m;
+        }
+      }
+      planCfg = { ...cfg, swcap_to_model: keptMap };
+      dropped.forEach((c) => dropCaps.push(c));
+    }
+    const declared = Object.keys(planCfg.swcap_to_model || {});
     // **按组计数，不是按能力计数。** 一个组 = 一个模型。usb_hid 声明两项
     // 能力（视觉 + 工具调用）但它们同组，所以是**一个**模型需求 —— 若按
     // declared.length 判定就会把它误判成「刚需多模型」→ 单卡板直接
     // blocked，整张卡不可用，而它本来只需要一个模型。
-    const groups = Array.from(_capGroups(cfg).values());
+    const groups = Array.from(_capGroups(planCfg).values());
     // 实际卡位。正常就是 NPU0；万一枚举顺序变了（可跑模型的卡不是索引 0），
     // 这里跟着走 —— 单卡板上也可能不是 0。
     const npu = (envCheck.modelCards && envCheck.modelCards[0] != null)
@@ -1151,7 +1181,7 @@
     //
     // 拿不到模型清单 ⇒ 保守当成占卡（维持旧行为）。
     const cardGroups = groups.filter((g) => {
-      const m = (cfg.swcap_to_model || {})[g[0]];
+      const m = (planCfg.swcap_to_model || {})[g[0]];
       const cards = _modelEpCards((envCheck && envCheck.supportedModels) || [],
                                   m && m.model_id);
       return cards === null ? true : cards > 0;
@@ -1163,35 +1193,35 @@
       // 单卡板上照样要它 —— 它的卡位由 _resolvePin 解析成 null（任意位置）。
       const keep = groups.reduce((acc, g) => acc.concat(g), []);
       return {
-        active: true, blocked: false, baseCfg: cfg, npu,
+        active: true, blocked: false, baseCfg: cfg, npu, dropCaps,
         requiredCaps: declared,
         pickable: null, choice: null,
         effCfg: declared.length
-          ? { ..._singleEffCfgFor(cfg, keep, npu), steps: _stepsWithout(cfg, null) }
-          : { ...cfg, swcap_to_model: {} },
+          ? { ..._singleEffCfgFor(planCfg, keep, npu), steps: _stepsWithout(planCfg, null) }
+          : { ...planCfg, swcap_to_model: {} },
       };
     }
 
     // 多组：应用自己声明「单卡下能二选一的是哪两个」（wizard.json
     // 的 single_card_pick，可带 skip_steps）。声明了就让用户选；没声明
     // = 刚需多模型 → 单卡不可用。
-    const pick = Array.isArray(cfg.single_card_pick) ? cfg.single_card_pick : [];
+    const pick = Array.isArray(planCfg.single_card_pick) ? planCfg.single_card_pick : [];
     const usable = pick.filter(
-      (p) => p && p.cap && cfg.swcap_to_model && cfg.swcap_to_model[p.cap]);
+      (p) => p && p.cap && planCfg.swcap_to_model && planCfg.swcap_to_model[p.cap]);
     if (usable.length >= 2) {
       const def = usable[0].cap;          // 默认选第一个（vd = 视频描述）
       const defPick = usable.find((p) => p.cap === def);
       return {
-        active: true, blocked: false, baseCfg: cfg, npu,
+        active: true, blocked: false, baseCfg: cfg, npu, dropCaps,
         // requiredCaps 是选中项**整组**的能力（选组不是选单个能力）
-        requiredCaps: _groupOf(cfg, def),
+        requiredCaps: _groupOf(planCfg, def),
         pickable: usable, choice: def,
-        effCfg: _singleEffCfg(cfg, defPick, npu),
+        effCfg: _singleEffCfg(planCfg, defPick, npu),
       };
     }
 
     return {
-      active: true, blocked: true, baseCfg: cfg, npu,
+      active: true, blocked: true, baseCfg: cfg, npu, dropCaps,
       requiredCaps: declared,
       pickable: null, choice: null,
       effCfg: null,

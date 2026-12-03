@@ -6531,6 +6531,23 @@ snapshot() 新增 model_cards / card_count 两个字段
 ]
 ```
 
+#### 自动降级
+
+有些应用的双卡模型只是**增强** —— 单卡照样能用核心功能，只是少一个能力
+（课堂分析：双卡 embedding + LocateAnything，单卡只用 embedding）。
+这时用 `single_card_drop`（**自动**放弃，不打扰用户）：
+
+```json
+"single_card_drop": ["swcap_vision_grounding"]
+```
+
+`state.js::_planSingleCard` 在多组分支**之前**把它对应的**整组**从
+`swcap_to_model` 里剔除（组 = 一个模型）；剩下的组 ≤1 就走「单组」分支 ⇒
+`requiredCaps` 只含剩下的能力、「一键开启所需模型」只起剩下的模型、
+env 步追加一行中性 `— swcap_vision_grounding（单卡下未启用）`。
+与 `single_card_pick`（`usable.length >= 2`，让用户选）不同，drop 不需要
+任何交互。没有 `single_card_drop` 的卡走原分支，行为逐字不变。
+
 没声明 = 刚需多模型 → 单卡直接判定为不可用：环境检查页显示红色
 阻断提示、**不渲染**「一键开启」按钮、「下一步」禁用（但保留「跳过向导」，
 让用户能离开去看应用页的错误提示）。
