@@ -216,15 +216,21 @@ def jobs_root() -> Path:
 
 
 def default_model_dir() -> Path:
-    """模型目录（``~/models/Lite-Avatar``）。
+    """模型目录（``<模型根>/Lite-Avatar``）。
 
-    优先看环境变量 ``WDNAI_LITE_AVATAR_DIR``，与其它模型的环境变量约定
-    一致；否则用 ``~/models/Lite-Avatar``。
+    ``WDNAI_LITE_AVATAR_DIR`` 显式指定优先；否则用全仓统一的模型根
+    （``WDNAI_MODELS_DIR`` ← ``base.model_path``，兜底 ``/userdata/models``
+    → ``/mnt/oem/models`` → ``<操作员家目录>/models``）。
+
+    ⚠️ 不能用 ``Path.home()``：服务以 root 跑（``$HOME=/root``），会解析成
+    不存在的 ``/root/models/Lite-Avatar`` ⇒ 本地形象一个都列不出来，官方形象库
+    下载直接在 ``mkdtemp`` 上抛 ``[Errno 2]``（2026-12-04 实测）。
     """
-    env = os.environ.get("WDNAI_LITE_AVATAR_DIR")
+    env = (os.environ.get("WDNAI_LITE_AVATAR_DIR") or "").strip()
     if env:
         return Path(env).expanduser()
-    return Path.home() / "models" / "Lite-Avatar"
+    from app.core.compute.workers import models_root
+    return Path(models_root()) / "Lite-Avatar"
 
 
 def _wav_chunks(path: Path):

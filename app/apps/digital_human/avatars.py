@@ -606,6 +606,24 @@ class AvatarRegistry:
         with self._lock:
             return dict(self._downloads)
 
+    def _ensure_root(self) -> Path:
+        """确保 ``<模型目录>/avatars/`` 存在并返回它。
+
+        模型目录本身**不**自动创建 —— 没有模型时往里下素材只会让人误以为
+        「装好了」，所以缺失就当场报错。
+        """
+        if not self.model_dir.is_dir():
+            raise AvatarError(
+                "模型目录不存在: {} —— 形象素材要放在模型目录下的 avatars/。"
+                "请先在「算力页 → 模型下载」安装 Lite-Avatar 模型，"
+                "或用环境变量 WDNAI_LITE_AVATAR_DIR 指向已有目录。".format(
+                    self.model_dir))
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AvatarError("形象库目录不可用: {}（{}）".format(self.root, exc)) from exc
+        return self.root
+
     def pull(self, avatar_id: str, collection: str = "") -> dict:
         """后台下载一个官方形象（素材包 + 预览图）。
 
@@ -615,6 +633,9 @@ class AvatarRegistry:
         target = self.avatar_dir(avatar_id)
         if is_avatar_dir(target):
             return {"ok": True, "id": avatar_id, "state": "done", "local": True}
+        # **同步**准备好目录 —— 不然后台线程一进 ``mkdtemp`` 就抛
+        # ``[Errno 2]``，前端只看到一句看不懂的报错（2026-12-04 实测）。
+        self._ensure_root()
         with self._lock:
             cur = self._downloads.get(avatar_id)
             if cur and cur.get("state") in ("running", "done"):
@@ -637,6 +658,8 @@ class AvatarRegistry:
         target = self.avatar_dir(avatar_id)
         try:
             LOG.info("digital_human: 开始下载形象 %s", avatar_id)
+            # 目录可能在 ``pull()`` 之后被删掉 ⇒ 再兜一次，别死在一句 ``[Errno 2]`` 上。
+            self._ensure_root()
             tmp_dir = Path(tempfile.mkdtemp(prefix="avatar-", dir=str(self.root)))
             try:
                 zip_path = tmp_dir / "asset.zip"
