@@ -269,11 +269,124 @@ HF 换 IP 也不会失联。`tools/hf_sni_proxy.py --print-hosts` 可以直接
 **完整的发布流程不在本文** —— 见
 [`docs/MODEL_PUBLISH_GUIDE.md`](MODEL_PUBLISH_GUIDE.md)。
 
-## 7. 相关文档
+## 7. 代理也是**模型下载的兜底通道**（2026-12-03 新增）
+
+> 这一节是本文最重要的一节 —— 2026-12-03 算力配置页下载
+> `wardner/Lite-Avatar` 卡死，根因里有**一条**就是「镜像抽风」，
+> 而代理正是那条**不走镜像**的路。
+
+### 7.1 症状
+
+算力配置页 → 模型下载 → 选 `Lite-Avatar`，然后：
+
+```
+.gitattributes · curl rc=22，重试
+.gitattributes · curl rc=22，重试
+…（一直卡在这里）
+```
+
+板上 `~/.cache` 里的下载日志（`/userdata/models/.dl-<模型>/.cache/download.log`）
+连着 12 行：
+
+```
+curl: (22) The requested URL returned error: 503
+```
+
+### 7.2 根因：镜像是**共享**资源，回源失败就回 503
+
+hf-mirror 的 `resolve-cache` 层在回源（去真 Hub 取 blob）失败时**一律回
+503**，而且**只对一部分文件**回：
+
+| 文件 | 镜像 | 说明 |
+|---|---|---|
+| `.gitattributes` | **503** | 稳定复现，每次 6~22 s |
+| `SHA256SUMS` | **503** | 稳定复现 |
+| `e2e_v4.json` | **503** | 稳定复现 |
+| `README.md` | 200 | 但要 14~29 s（回源很慢） |
+
+⇒ 客户端**没法预判**哪个文件能下。而下载器把 `.gitattributes` 排在
+**第一个**（`.` 排 ASCII 最前）⇒ 第一个文件就把整个任务卡死。
+
+### 7.3 走代理的结果：同一批文件 100% 成功，且快 6 倍
+
+| 路径 | `.gitattributes` | `SHA256SUMS` | `e2e_v4.json` | `README.md` |
+|---|---|---|---|---|
+| 镜像 | 503（6~22 s） | 503 | 503 | 200（14~29 s） |
+| **本机代理** | **200（2.1 s）** | **200（4.2 s）** | **200（2.4 s）** | **200（2.5 s）** |
+
+代理这条路是**第一方直连真 Hub**，不经过任何共享缓存 ⇒ 没有 503。
+
+### 7.4 下载器怎么用上它
+
+`app/core/compute/hf_transfer.py` 现在有**多端点**概念：
+
+* **端点顺序**由 `WDNAI_DOWNLOAD_ENDPOINTS` 决定（逗号分隔，**前面的先用**），
+  默认 `http://127.0.0.1:8787,https://hf-mirror.com` ⇒ **代理优先**。
+* ⚠️ **下载层故意不读 `HF_ENDPOINT`** —— 那是 huggingface_hub / wdnai SDK
+  的旋钮：`.venv/src/wdnai/src/wdnai/backends/_common.py` 里有
+  `os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com/")`
+  ⇒ **只要 SDK 被 import，它就必然是镜像**。照着它走，代理这条第一方
+  直连通道就形同虚设（2026-12-03 实测：下载全程打在镜像上，
+  1.4 文件/s，而代理是 8~12 文件/s）。
+
+规则：
+
+1. 启动时**探活**备用端点（`HEAD /`）—— 探不通就直接**丢掉**它，
+   免得每个文件都去撞一面墙；
+2. 端点**不可接受**时自动换到另一个可接受的（**可以往回换**）：
+   * 「不可接受」= 失败率过高（≥10 次尝试、≥5 次失败、失败占比 ≥2/3）
+     **或** 耗时中位数 > 8 s（窗口 16 个样本）；
+   * ⚠️ **不能用「连续 5xx 次数」** —— 成功会把那个计数清零，
+     于是判据永远不触发（实测日志里 45 条 503，一个都没切）；
+3. 切换会写进**下载日志**（`端点切换: …`）—— uvicorn 的日志配置可能
+   吞掉 app 的 logger，下载日志是用户一定会去看的地方。
+
+### 7.5 下载速度：小文件必须并发
+
+模块里原本有「并发不放大带宽 ⇒ 只做单流串行」的结论 —— 那是**大文件**
+（带宽瓶颈）的结论。**小文件是延迟瓶颈**：每个文件 1~2.5 s 全是等网络。
+
+实测（经本机代理，单跑）：
+
+| 并发 | 吞吐 | 备注 |
+|---|---|---|
+| 1 | 0.34 文件/s | 串行 |
+| 4 | 3.51 文件/s | |
+| **8** | **7.37 文件/s** | **当前默认** |
+| 12 | 10.15 文件/s | 开始偶发 429 |
+| 16 | 12.55 文件/s | 与别的流量同时跑就撞 429 |
+
+⇒ 6340 个文件的仓：**串行 5 小时 → 并发 8 约 13 分钟**。
+取 8 而不是 16：真 Hub 会开始回 **429**（实测两路流量同时跑就撞上了）。
+
+### 7.6 装法（代理要**常驻**）
+
+```bash
+sudo bash scripts/install_hf_sni_proxy.sh          # 装 + 开机自启
+sudo bash scripts/install_hf_sni_proxy.sh --uninstall
+```
+
+装成 `hf-sni-proxy.service`（`Restart=always`）。**代理不在，镜像一抽风
+模型下载就卡死** —— 它是兜底，不是可有可无。
+
+```bash
+systemctl status hf-sni-proxy.service
+journalctl -u hf-sni-proxy.service -n 50
+```
+
+### 7.7 代理不在时会怎样
+
+不会报错，只是**少一条兜底路**：备用端点探活失败 → 被丢弃 → 下载退回
+「只用镜像」。所以代理挂掉 ≠ 模型下载立刻坏，但镜像抽风时会坏。
+
+## 8. 相关文档
 
 * [`docs/MODEL_PUBLISH_GUIDE.md`](MODEL_PUBLISH_GUIDE.md) ——
   维护者：怎么把模型发布到 HuggingFace
 * [`docs/MODEL_INSTALL_GUIDE.md`](MODEL_INSTALL_GUIDE.md) ——
   用户：clone 下来怎么装
 * `tools/hf_sni_proxy.py` —— 本文描述的 SNI 绕行代理
+* `scripts/install_hf_sni_proxy.sh` —— 把代理装成常驻 systemd 服务
 * `tools/publish_hf_model.py` —— 建仓 + 上传 + 前后校验一条龙
+* `scripts/verify_hf_transfer.py` —— 下载内核的回归（分页 / 端点切换 /
+  快速失败 / 元数据降级）

@@ -694,8 +694,8 @@ class DownloadManager:
                 job.notice = f"镜像配额暂时耗尽，等待 {seconds}s 后重试（第 {attempt} 次）"
 
         try:
-            tree = xfer.repo_tree(job.repo, quota_retries=3,
-                                  on_quota_wait=_on_quota_wait)
+            tree = xfer.repo_tree_detail(job.repo, quota_retries=3,
+                                          on_quota_wait=_on_quota_wait)
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 job.state = STATE_FAILED
@@ -704,7 +704,7 @@ class DownloadManager:
             return
         with self._lock:
             job.files_total = len(tree)
-            job.bytes_total = sum(tree.values())
+            job.bytes_total = sum(info["size"] for info in tree.values())
 
         # 磁盘预算：不够就别开始
         #
@@ -729,6 +729,7 @@ class DownloadManager:
         ok, detail = xfer.download_repo(
             job.repo, staging, log_path=log_path,
             on_event=on_event, should_cancel=job.cancelled,
+            detail=tree,
         )
 
         with self._lock:

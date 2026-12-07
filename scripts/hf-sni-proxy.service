@@ -1,0 +1,20 @@
+[Unit]
+Description=HuggingFace SNI bypass proxy (direct route to huggingface.co)
+Documentation=file:///home/rockchip/.wardner/wdnwebui/docs/HF_SNI_PROXY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/rockchip/.wardner/wdnwebui
+# 上游真 IP 会变（AWS 换过）⇒ 代理自己用境外 DoH 每 6 小时刷新一次。
+ExecStart=/home/rockchip/.wardner/wdnwebui/.venv/bin/python tools/hf_sni_proxy.py --listen 127.0.0.1 --port 8787 --refresh-hours 6
+# 必须常驻：它是模型下载的兜底通道 —— 镜像回源失败时会对部分文件稳定
+# 503（2026-12-03 实测），代理不在就只剩卡死。
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

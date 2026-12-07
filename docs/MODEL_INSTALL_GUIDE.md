@@ -61,6 +61,55 @@ curl -X POST https://<板子IP>:8000/api/compute/refresh-models
 
 ## 常见问题
 
+### 模型下载卡在某个文件上（`curl rc=22` / 一直不动）
+
+先看**下载日志**（比界面上的提示信息量大得多）：
+
+```bash
+tail -30 /userdata/models/.dl-<模型名>/.cache/download.log
+```
+
+| 日志里是什么 | 含义 | 怎么办 |
+|---|---|---|
+| `curl: (22) ... error: 503` | **镜像**（hf-mirror）回源失败 | 正常现象，下载器会**自动换到备用通道**（本机 SNI 代理）重试；等它切过去即可 |
+| `curl: (22) ... error: 429` | 上游**限流** | 正常，会自动退避重试 |
+| `端点切换: …` | 下载器换了一条路 | **不用管** —— 这行就是「已经换路」的记录 |
+| `curl: (22) ... error: 404` | 远端真的**没有**这个文件 | 不会重试（快速失败）；多半是仓库版本对不上 |
+| `curl: (28)` | 连接卡死（速度看门狗踢的） | 自动续传；反复出现就是网络问题 |
+| `curl: (22) ... error: 416` | 本地已经下完 | 正常，视为成功 |
+
+界面上会播报「xxx 返回 503，切换到 yyy」—— 看到这句话就说明**已经换路**了，
+不用管。
+
+⚠️ 如果一直卡着不换路，检查兜底通道在不在：
+
+```bash
+systemctl is-active hf-sni-proxy.service
+```
+
+不在就装上（它是**第一方直连**真 Hub，不受镜像抽风影响）：
+
+```bash
+sudo bash scripts/install_hf_sni_proxy.sh
+```
+
+端点顺序由环境变量 `WDNAI_DOWNLOAD_ENDPOINTS` 决定（逗号分隔，前面的先用；
+默认 `http://127.0.0.1:8787,https://hf-mirror.com`）。
+⚠️ **不要用 `HF_ENDPOINT` 调它** —— 那是 SDK 的旋钮，wdnai 在 import 时
+就会 `setdefault` 成镜像。
+
+详见 [`docs/HF_SNI_PROXY.md`](HF_SNI_PROXY.md) §7。
+
+### 下载完了，但模型没出现在算力配置页
+
+模型目录里必须有 **worker 配置**（含 `spec_factory` 的 `.json`）。
+下载器在最后会检查这一项，没有就会明确报「仓内没有 worker manifest」。
+也可以手工确认：
+
+```bash
+ls /userdata/models/<模型名>/*.json
+```
+
 ### 卡片出现了，但启用时报「模型目录不存在」
 
 worker 配置在，但权重文件不在同一个文件夹里。检查：
