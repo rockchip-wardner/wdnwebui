@@ -98,6 +98,9 @@ function mkNode(tag) {
     setAttribute() {},
     getAttribute() { return null; },
     select() {},
+    // ⚠️ **querySelector 也要有** —— 卡片在向导里会问「摘要容器在不在」
+    // （找不到就退化成直接追加）。stub 里返回 null = 「没有那个容器」。
+    querySelector() { return null; },
     querySelectorAll() { return []; },
   };
   Object.defineProperty(node, "className", {
@@ -127,7 +130,30 @@ globalThis.navigator = { clipboard: null, userAgent: "dukpy" };
 globalThis.window = {
   location: { origin: "http://dukpy", href: "http://dukpy/" },
   isSecureContext: false,
-  addEventListener() {},
+  // ⚠️ **事件要真收真发** —— 卡片靠 ``wizard:step-rendered`` 往向导里
+  // 注入「只读维度列表」；stub 只记不发的话，那条链路就测不到。
+  _listeners: {},
+  addEventListener(type, fn) {
+    (this._listeners[type] = this._listeners[type] || []).push(fn);
+  },
+  removeEventListener(type, fn) {
+    const l = this._listeners[type] || [];
+    const i = l.indexOf(fn);
+    if (i >= 0) l.splice(i, 1);
+  },
+  dispatchEvent(ev) {
+    ((this._listeners[ev.type] || []).slice()).forEach((fn) => {
+      try { fn(ev); } catch (_) {}
+    });
+    return true;
+  },
+};
+/** 触发一次向导事件（框架渲染完一步就发这个）。 */
+globalThis.__fireWizard = function (stepId, appId) {
+  globalThis.window.dispatchEvent({
+    type: "wizard:step-rendered",
+    detail: { appId: appId || "content-review", stepId: stepId },
+  });
 };
 globalThis.localStorage = {
   _data: {},
@@ -283,6 +309,98 @@ def run_review_click() -> dict:
             '((REG["cr-result-badge"] || {}).textContent) || ""'),
         "result_state": interp.evaljs(
             '(((REG["cr-result-badge"] || {}).dataset || {}).state) || ""'),
+        "review_badge": interp.evaljs(
+            '((REG["cr-review-badge"] || {}).textContent) || ""'),
+    }
+
+
+#: 探向导里卡片注入的东西：
+#:   · 「审查维度」步 → 只读列表（文本 + 里面有没有可编辑控件）
+#:   · 「完成配置」步 → 卡片补的那行摘要
+WIZARD_PROBE = r"""
+var __body = REG["wd-wizard-body"];
+var __kids = (__body && __body.children) || [];
+var __wrap = null;
+var __sum = null;
+for (var i = 0; i < __kids.length; i++) {
+  var k = __kids[i];
+  if (!__wrap && (k.className || "").indexOf("cr-wiz-dims") >= 0) __wrap = k;
+  if (!__sum && k.id === "cr-wiz-summary-dims") __sum = k;
+}
+var __text = function (node) {
+  if (!node) return "";
+  var out = node.textContent || "";
+  var kids = node.children || [];
+  for (var i = 0; i < kids.length; i++) out += __text(kids[i]);
+  return out;
+};
+var __editable = function (node) {
+  if (!node) return 0;
+  var tag = String(node.tagName || "").toLowerCase();
+  var n = (tag === "input" || tag === "textarea"
+          || tag === "select" || tag === "button") ? 1 : 0;
+  var kids = node.children || [];
+  for (var i = 0; i < kids.length; i++) n += __editable(kids[i]);
+  return n;
+};
+JSON.stringify({
+  found: !!__wrap,
+  text: __text(__wrap),
+  editable: __editable(__wrap),
+  summary_found: !!__sum,
+  summary: __text(__sum),
+});
+"""
+
+
+def run_wizard_step(step_id: str) -> dict:
+    """跑一遍卡片 app.js，再模拟框架渲染向导的某一步。
+
+    框架渲染完一步会发 wizard:step-rendered ⇒ 卡片往那一步里注入
+    自己的东西（这张卡 = 只读的审查维度列表 / 完成页摘要行）。
+    """
+    import dukpy
+
+    src = open(CARD_JS, encoding="utf-8").read()
+    interp = dukpy.JSInterpreter()
+    interp.evaljs(DOM_STUB)
+    interp.evaljs(src)
+    interp.evaljs('__fireWizard("%s");' % step_id)
+    raw = interp.evaljs(WIZARD_PROBE)
+    return json.loads(raw if isinstance(raw, str) else str(raw))
+
+
+def run_wizard_snapshot() -> dict:
+    """走一遍 applyWizardSnapshot（向导走完的最后一步）。
+
+    断言「向导里填的内容落到功能页」+「审查真的跑了」。
+    """
+    import time
+
+    import dukpy
+
+    src = open(CARD_JS, encoding="utf-8").read()
+    interp = dukpy.JSInterpreter()
+    interp.evaljs(DOM_STUB)
+    interp.evaljs(src)
+    # void：applyWizardSnapshot 是 async，返回 Promise —— dukpy 没法把它
+    # 转成 Python 对象，直接丢掉返回值、轮询落定后的提示语。
+    interp.evaljs(
+        'void window.ImApp_content_review.applyWizardSnapshot({'
+        ' text: "限时优惠，点击领取优惠券",'
+        ' image: "data:image/png;base64,QUJDREVG" });'
+    )
+    note = ""
+    for _ in range(100):
+        note = interp.evaljs('((REG["cr-run-note"] || {}).textContent) || ""')
+        if note in ("完成", "失败"):
+            break
+        time.sleep(0.02)
+    return {
+        "note": note,
+        "text_value": interp.evaljs('((REG["cr-text"] || {}).value) || ""'),
+        "image_b64": interp.evaljs(
+            '((window.ImApp_content_review.app || {})._imageB64) || ""'),
         "review_badge": interp.evaljs(
             '((REG["cr-review-badge"] || {}).textContent) || ""'),
     }
@@ -762,6 +880,11 @@ def main() -> int:
           not unscoped, str(unscoped))
     check("维度列表改成多列网格",
           "#page-content-review .cr-items" in css and "grid-template-columns" in css)
+    # ⚠️ 模板里预览图是 `<img hidden>`（没选图就不该占位），但 CSS 的
+    # `display:block` 优先级高于 UA 样式表的 `[hidden]{display:none}`
+    # ⇒ 没选图时浏览器照样画一个**破图图标 + alt 文字**（看着像出了错）。
+    check("图片预览的 hidden 属性赢过 display:block（没选图时不画破图）",
+          ".cr-image-preview[hidden]" in css and "display: none;" in css)
 
     # 结构：上面两张卡并排（.cr-grid），结果卡仍在外面保持全宽
     def _div_block(src: str, opener: str) -> str:
@@ -819,6 +942,65 @@ def main() -> int:
     check("busy 状态的徽章配了琥珀色",
           '#page-content-review #cr-result-badge[data-state="busy"]' in css,
           "")
+
+    # ---------------------------------------------------------------- [10] --
+    print("\n[10] 向导：审查维度（只读）+ 待审查内容")
+
+    wiz2 = json.load(open(WIZARD_JSON, encoding="utf-8"))
+    steps = wiz2.get("steps") or []
+    ids = [s.get("id") for s in steps]
+    check("向导有 4 步：环境 / 审查维度 / 待审查内容 / 完成配置",
+          ids == ["env", "dims", "content", "finish"], str(ids))
+
+    dims_step = next((s for s in steps if s.get("id") == "dims"), None)
+    check("「审查维度」是向导里的一步",
+          bool(dims_step) and dims_step.get("kind") == "form", str(dims_step))
+    check("「审查维度」这一步**没有可填字段**（只读 ⇒ 框架不生成任何输入控件）",
+          (dims_step or {}).get("fields") in (None, []),
+          str((dims_step or {}).get("fields")))
+
+    content_step = next((s for s in steps if s.get("id") == "content"), None)
+    cf = {f.get("id"): f for f in ((content_step or {}).get("fields") or [])}
+    check("「待审查内容」有文字输入框（textarea）",
+          (cf.get("cr-review-text") or {}).get("type") == "textarea", str(cf))
+    check("「待审查内容」有图片输入框（image）",
+          (cf.get("cr-review-image") or {}).get("type") == "image", str(cf))
+    check("两个字段的 ui_key = text / image（框架据此给 opts.text / opts.image）",
+          (cf.get("cr-review-text") or {}).get("ui_key") == "text"
+          and (cf.get("cr-review-image") or {}).get("ui_key") == "image", str(cf))
+
+    check("app.js 监听了 wizard:step-rendered（卡片往向导里塞只读列表）",
+          "wizard:step-rendered" in js)
+    check("app.js 注入了只读维度列表", "cr-wiz-dims" in js)
+    check("只读列表标了 translate=no（维度名是数据，不是界面文案）",
+          'setAttribute("translate", "no")' in js)
+
+    # 真跑 app.js：模拟框架渲染「审查维度」步
+    wd = run_wizard_step("dims")
+    check("向导的「审查维度」步渲染出了列表", wd.get("found"), str(wd)[:200])
+    check("列表里是功能页当前的 7 个默认维度",
+          all(x in (wd.get("text") or "") for x in ("广告", "诈骗", "火星文")),
+          (wd.get("text") or "")[:120])
+    check("**列表是只读的**（里面一个输入框 / 按钮都没有）",
+          wd.get("editable") == 0, str(wd.get("editable")))
+    check("列表写明了「只读」",
+          "只读" in (wd.get("text") or ""), (wd.get("text") or "")[:120])
+
+    # 真跑 app.js：模拟框架渲染「完成配置」步
+    wf = run_wizard_step("finish")
+    check("「完成配置」步补了「审查维度」摘要行",
+          wf.get("summary_found"), str(wf)[:200])
+    check("摘要行写了维度项数",
+          "7 项" in (wf.get("summary") or ""), wf.get("summary"))
+
+    # 向导走完的最后一步：内容落到功能页 + 审查真的跑了
+    ws = run_wizard_snapshot()
+    check("向导走完 → 待审查文字落到功能页的输入框",
+          ws.get("text_value") == "限时优惠，点击领取优惠券", ws.get("text_value"))
+    check("向导走完 → 待审查图片落到功能页（base64）",
+          ws.get("image_b64") == "QUJDREVG", ws.get("image_b64"))
+    check("向导走完 → 审查真的跑了（提示语「完成」）",
+          ws.get("note") == "完成", ws.get("note"))
 
     print("\n" + "=" * 72)
     print(f"通过 {_PASS} 项,失败 {_FAIL} 项")
