@@ -71,6 +71,14 @@
       }
     },
 
+    // 卡片声明「离开页面不打断后台任务」（manifest 的
+    // demo_guard.keep_running_on_leave）⇒ 向导模式 / 返回首页 / 侧栏切卡
+    // 都不弹确认、不 stop。默认 false ⇒ 其它卡行为一字不变。
+    keepsRunning(page) {
+      const reg = this._registry[page];
+      return !!(reg && reg.keepRunningOnLeave);
+    },
+
     report(page, snap) {
       this._cache[page] = snap || {};
       this._refreshActive();
@@ -460,6 +468,7 @@
 
     async _maybeConfirmLeave(fromPage) {
       if (!DemoGuard._isDemoPage(fromPage)) return "stop";
+      if (DemoGuard.keepsRunning(fromPage)) return "stop";
       if (!DemoGuard.isActive(fromPage)) return "stop";
       // Show a small confirm dialog before tearing down.
       const name = DemoGuard._labels[fromPage] || fromPage;
@@ -1015,8 +1024,11 @@
         // 开着 wizard 看了一眼,点这个按钮的语义也是"我要离开这张卡"。
         // 只在真的有 running session 时顺手 stopAndClear 释放算力;
         // 没有的话直接走清状态 + 切回首页。
-        if (DemoGuard.isActive(currentPage())) {
-          await DemoGuard.stopAndClear(currentPage());
+        // ⚠️ 卡片声明 ``keep_running_on_leave``（课堂分析）⇒ 不停后台任务。
+        const leavePage = currentPage();
+        if (!DemoGuard.keepsRunning(leavePage)
+            && DemoGuard.isActive(leavePage)) {
+          await DemoGuard.stopAndClear(leavePage);
         }
         DemoGuard._activeApp = null;
         // 显式退出:
@@ -1231,7 +1243,11 @@
       // 只在**真的在跑**时才停（``DemoGuard.isActive``）⇒ 空闲的卡点这个
       // 按钮行为零变化。``stopAndClear`` 走 card manifest 声明的
       // ``stop_endpoints``（ASR = ``POST /api/qwen3-asr/stop``）。
-      if (DemoGuard.isActive(appId)) {
+      // ⚠️ 卡片声明 ``keep_running_on_leave``（课堂分析）⇒ **不停**：
+      // 它的提取/分析是长任务，用户只是进向导看看，不该被打断；真正要
+      // 停旧任务是向导最后一步「完成配置」（卡片在 applyWizardSnapshot
+      // 里自己先停后起）。
+      if (!DemoGuard.keepsRunning(appId) && DemoGuard.isActive(appId)) {
         try { await DemoGuard.stopAndClear(appId); } catch (_) { /* ignore */ }
       }
       if (typeof window.enterWizardMode === "function") {
@@ -1340,6 +1356,9 @@
         active: (snap) => _evalActiveByKeys(snap, activeKeys),
         stop:   () => _runStopEndpoints(stopEps),
         stopSync: () => _runStopSyncEndpoints(syncEps),
+        // 「离开页面不打断后台长任务」：向导模式 / 返回首页 / 侧栏切卡
+        // 都不 confirmation、不 stop。默认 false ⇒ 其它卡行为不变。
+        keepRunningOnLeave: !!(dg.keep_running_on_leave),
       });
     }
   }

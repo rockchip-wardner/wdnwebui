@@ -110,6 +110,9 @@ class CardManifest:
     # ---- Status (defaults after non-defaults) ----
     status: str = "ok"  # "ok" | "template_missing" | "fatal"
     errors: list[str] = field(default_factory=list)
+    # ``demo_guard.keep_running_on_leave`` —— 离开页面（向导模式 / 返回首页
+    # / 侧栏切卡）**不打断**后台长任务。默认 False ⇒ 其它卡行为不变。
+    demo_guard_keep_running_on_leave: bool = False
     # ---- Visibility ----
     # ``hidden: true`` 让该卡片从首页应用网格消失(代码 / API / 静态资源
     # 全部保留,前端直接 #/<id> 仍可访问,反序列化时想恢复只需置 false)。
@@ -414,6 +417,8 @@ def _validate(
         demo_guard_active_state_keys=list(demo_guard.get("active_state_keys") or []),
         demo_guard_stop_endpoints=list(demo_guard.get("stop_endpoints") or []),
         demo_guard_stop_sync_endpoints=list(demo_guard.get("stop_sync_endpoints") or []),
+        demo_guard_keep_running_on_leave=bool(
+            demo_guard.get("keep_running_on_leave") or False),
         requires_core=list(raw.get("requires_core") or []),
         hidden=bool(raw.get("hidden", False)),
         display_order=int(raw.get("display_order", 9999)),

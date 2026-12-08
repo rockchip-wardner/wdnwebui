@@ -264,6 +264,7 @@ def _manifest_to_dict(m: CardManifest, stamp=None) -> dict:
             "active_state_keys": m.demo_guard_active_state_keys,
             "stop_endpoints": m.demo_guard_stop_endpoints,
             "stop_sync_endpoints": m.demo_guard_stop_sync_endpoints,
+            "keep_running_on_leave": m.demo_guard_keep_running_on_leave,
         },
         # .get() 是故意的：卡片包可以被用户自己装进来，manifest 的
         # prompts 段缺失是迟早的事。这里是首页渲染的必经路径，一个 KeyError
