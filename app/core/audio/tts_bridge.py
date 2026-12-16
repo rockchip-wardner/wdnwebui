@@ -23,7 +23,7 @@ import importlib
 import time
 from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 
 # 播放目标常量(纯字符串,与具体实现无关)
@@ -89,6 +89,8 @@ class TTSRequest:
     non_streaming_mode: bool = False
     save_wav:    bool = True          # False = 不落盘（同传用）
     tempo:       float = 1.0          # 播放变速（1.0 = 不变速）
+    #: 指定 TTS 模型；空 = 取第一个 TTS 模型（老行为）。
+    model_id:    str = ""
     #: **首个解码窗口攒多少帧才开声**（0 = SDK 默认 25）。
     #:
     #: ⚠️ 上游实现首窗硬等满 50 帧（= 4 s 音频）⇒ 实测「合成首窗」
@@ -150,15 +152,70 @@ def tts_model_id() -> str:
     id（版本升级）时，写死的名字就失效 ⇒ 进度条永远等不到 ⇒ 表现为
     「进度条卡住」而不是「模型没装」⇒ 很难查。
     """
+    ids = tts_model_ids()
+    return ids[0] if ids else ""
+
+
+def _tts_presets() -> dict:
+    """manifest 派生出的模型表（取不到 ⇒ 当没有 TTS 模型）。"""
     try:
         from app.core.compute.registry import MODEL_PRESETS
-    except Exception:  # noqa: BLE001 — 宿主还没就绪 ⇒ 当作「没有 TTS」
-        return ""
-    for model_id, preset in (MODEL_PRESETS or {}).items():
+    except Exception:  # noqa: BLE001 — 宿主还没就绪
+        return {}
+    return MODEL_PRESETS or {}
+
+
+def tts_model_ids() -> List[str]:
+    """本机所有提供 TTS 能力的 ``model_id``（按 manifest 展示序）。"""
+    out: List[str] = []
+    for model_id, preset in _tts_presets().items():
         caps = (preset or {}).get("capability_types") or []
         if "swcap_text_to_speech" in caps:
-            return str(model_id)
-    return ""
+            out.append(str(model_id))
+    return out
+
+
+def tts_model_kind(model_id: str) -> str:
+    """``model_id`` 的 ``ModelSpec.kind``（取不到返回空串）。"""
+    try:
+        from app.core.compute.workers import build_model_spec
+        return getattr(build_model_spec(model_id), "kind", "") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def tts_models() -> List[dict]:
+    """本机所有 TTS 模型的元信息（卡片「TTS 模型」下拉的数据源）。"""
+    presets = _tts_presets()
+    out: List[dict] = []
+
+    running: set = set()
+    try:
+        from app.core.compute.registry import get_registry
+        for handle in get_registry().list_sessions(
+                "swcap_text_to_speech", include_remote=False):
+            mid = getattr(handle, "model_id", "") or ""
+            if mid:
+                running.add(str(mid))
+    except Exception:  # noqa: BLE001 — registry 没就绪 ⇒ 全部按「没跑」处理
+        pass
+
+    for model_id in tts_model_ids():
+        preset = presets.get(model_id) or {}
+        kind = tts_model_kind(model_id)
+        item = {
+            "id": model_id,
+            "label": str(preset.get("label") or model_id),
+            "running": model_id in running,
+            "voice_preset": True,
+            "language_preset": True,
+            "sample_rate": 24000,
+            "kind": kind,
+        }
+        if kind == "higgs_tts":
+            item["language_preset"] = False
+        out.append(item)
+    return out
 
 
 def start_model(model_id: str) -> dict:

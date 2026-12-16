@@ -1,0 +1,21 @@
+{
+  "label": "[TTS]Higgs 语音合成",
+  "capability_types": [
+    "swcap_text_to_speech"
+  ],
+  "spec_factory": "higgs_tts",
+  "worker_name": "tts-higgs",
+  "model_dir_name": "Higgs_TTS",
+  "model_dir_env": "WDNAI_HIGGS_TTS_DIR",
+  "instance_name": "tts-higgs",
+  "memory_estimate_mb": 2400,
+  "estimated_init_seconds": 15,
+  "max_replicas_per_card": 1,
+  "infer_timeout_s": 900,
+  "description": "Higgs Audio v3 语音合成（RKNN3 三段，24 kHz mono，零样本）",
+  "notes": "扁平目录：ar_body + codec_encoder + codec_decoder 三段 RKNN3（RK1828）+ CPU 侧权重包（text/modality embedding、rvq、tokenizer、higgs_board.py），共 3.2 GB。零样本合成（24 kHz mono float32 WAV），长文本自动按 token 预算分段合成。非 resident：每次推理期间逐段加载/释放（ar_body init ≈ 12.5 s），短句端到端约 20~30 s。",
+  "available_targets": [
+    "182x"
+  ],
+  "display_order": 62
+}

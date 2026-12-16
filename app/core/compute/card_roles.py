@@ -76,6 +76,7 @@ MODEL_ROLES: Dict[str, str] = {
     "qwen3-asr": ROLE_PERCEPTION,
     "hy-mt-1-5": ROLE_PERCEPTION,
     "qwen3-tts": ROLE_SPEECH,
+    "higgs-tts": ROLE_SPEECH,
 }
 
 #: 感知链的**锚点** —— 链上其它模型跟随它所在的卡。
@@ -86,6 +87,7 @@ MODEL_LABELS: Dict[str, str] = {
     "qwen3-asr": "识别模型",
     "hy-mt-1-5": "翻译模型",
     "qwen3-tts": "语音合成模型",
+    "higgs-tts": "Higgs 语音合成模型",
 }
 
 
