@@ -1,0 +1,22 @@
+[Unit]
+Description=Announce board LAN IPv4 addresses by voice
+After=network.target NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=rockchip
+Group=rockchip
+WorkingDirectory=/opt/wdn-ip-announce
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+RuntimeDirectory=wdn-ip-announce
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -m wdn_ip_announce run --config /etc/wdn-ip-announce.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

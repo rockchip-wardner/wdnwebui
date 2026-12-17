@@ -21,6 +21,7 @@ source "$TLS_COMMON"
 WEB_UNIT="/etc/systemd/system/wdnwebui.service"
 CERT_CHECK_UNIT="/etc/systemd/system/wdnwebui-cert-check.service"
 CERT_CHECK_TIMER="/etc/systemd/system/wdnwebui-cert-check.timer"
+IP_ANNOUNCE_DIR="$SCRIPT_DIR/scripts/wdn_ip_announce"
 
 # TLS 证书目录 —— 与 scripts/gen_tls_ca.sh 用同一个环境变量名。
 #
@@ -61,6 +62,9 @@ fi
 
 uninstall() {
     local changed=0
+    if [ -f "$IP_ANNOUNCE_DIR/uninstall.sh" ]; then
+        bash "$IP_ANNOUNCE_DIR/uninstall.sh"
+    fi
     if [ -f "$WEB_UNIT" ]; then
         unit_name="$(basename "$WEB_UNIT")"
         systemctl disable --now "$unit_name" 2>/dev/null || true
@@ -225,6 +229,16 @@ EOF
     echo "wrote $WEB_UNIT (enabled, not started)"
 }
 
+install_ip_announce() {
+    local setup="$IP_ANNOUNCE_DIR/scripts/setup_tts_runtime.sh"
+    if [ ! -f "$IP_ANNOUNCE_DIR/install.sh" ] || [ ! -f "$setup" ]; then
+        echo "ERROR: 缺少 $IP_ANNOUNCE_DIR 安装文件。" >&2
+        return 1
+    fi
+    bash "$setup"
+    bash "$IP_ANNOUNCE_DIR/install.sh"
+}
+
 if [ "$UNINSTALL" = true ]; then
     uninstall
     exit 0
@@ -235,6 +249,7 @@ fi
 ensure_tls_cert
 write_web_unit
 write_cert_check_units
+install_ip_announce
 
 echo "done. Start it immediately with: systemctl start wdnwebui.service"
 echo "v0.6+: discovery uses FastDDS SIMPLE multicast (239.255.0.1:7400), there is no separate daemon."

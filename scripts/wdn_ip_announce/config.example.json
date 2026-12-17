@@ -1,0 +1,25 @@
+{
+  "stability_seconds": 4.0,
+  "collection_seconds": 8.0,
+  "boot_deadline_seconds": 25.0,
+  "poll_seconds": 2.0,
+  "sink_pattern": "^alsa_output\\..*es8388.*sink$",
+  "volume_floor": 0.7,
+  "audio_runtime_dir": "/run/user/1000",
+  "work_dir": "/run/wdn-ip-announce",
+  "control_socket": "/run/wdn-ip-announce/control.sock",
+  "tts_bin": "/opt/wdn-ip-announce-tts/venv/bin/piper",
+  "tts_model": "/opt/wdn-ip-announce-tts/models/zh_CN-huayan-medium.onnx",
+  "tts_model_config": "/opt/wdn-ip-announce-tts/models/zh_CN-huayan-medium.onnx.json",
+  "tts_length_scale": 1.0,
+  "tts_timeout_seconds": 30.0,
+  "tts_sentence_pause_seconds": 0.30,
+  "tts_nine_slowdown": 2.0,
+  "tts_nine_dot_asset": "/opt/wdn-ip-announce-tts/assets/nine_dot.wav",
+  "tts_dian_asset": "/opt/wdn-ip-announce-tts/assets/dian.wav",
+  "extra_interfaces": [],
+  "exclude_interfaces": [
+    "lo", "dummy*", "veth*", "docker*", "br-*", "br*", "virbr*",
+    "tun*", "tap*", "wg*", "tailscale*", "p2p-dev-*"
+  ]
+}
