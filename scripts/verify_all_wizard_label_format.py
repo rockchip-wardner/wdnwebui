@@ -8,6 +8,7 @@ CASES = [
     ("video-target-detection",   "detect", "vtd-prompt"),
     ("text-chat",                "prompt", "tc-prompt"),
     ("tts",                      "text",   "tts-text"),
+    ("audiobook",                "form",   "ab-text"),
 ]
 
 async def main():

@@ -94,7 +94,6 @@ class TtsAlert:
         req = TTSRequest(
             text=text,
             language=(self.language or "auto"),
-            speaker="",
             ref_speaker=(self.ref_speaker or default_ref_speaker()),
             instruct="",
             volume=_ALERT_VOLUME,

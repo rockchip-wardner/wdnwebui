@@ -244,7 +244,6 @@ async def post_speak_text(
     stride: str | None = Form(default=None),
     language: str = Form(default="auto"),
     volume: str = Form(default="0.1"),
-    speaker: str = Form(default=""),
     ref_speaker: str = Form(default=""),
 ) -> dict:
     """起一次**流式**「说话」：文本 → 板端 TTS → 边合成边渲染。
@@ -264,8 +263,18 @@ async def post_speak_text(
         stride = q.get("stride") or stride
         language = q.get("language") or language
         volume = q.get("volume") or volume
-        speaker = q.get("speaker") or speaker
         ref_speaker = q.get("ref_speaker") or ref_speaker
+
+    legacy = ""
+    if request.method == "GET":
+        legacy = (request.query_params.get("speaker") or "").strip()
+    else:
+        try:
+            legacy = str((await request.form()).get("speaker") or "").strip()
+        except Exception:  # noqa: BLE001
+            legacy = ""
+    if legacy:
+        raise HTTPException(400, "内置音色已移除，请改用 ref_speaker")
 
     text = (text or "").strip()
     if not text:
@@ -286,7 +295,6 @@ async def post_speak_text(
             stride=step,
             language=language or "auto",
             volume=max(0.0, min(1.0, vol)),
-            speaker=speaker or "",
             ref_speaker=ref_speaker or "",
         )
     except AvatarError as exc:

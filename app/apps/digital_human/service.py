@@ -630,7 +630,7 @@ class DigitalHumanService:
     # ------------------------------------------------------------------ #
     def start_text(self, text: str, avatar_id: Optional[str] = None,
                    stride: Optional[float] = None, *, language: str = "auto",
-                   volume: float = 0.1, speaker: str = "",
+                   volume: float = 0.1,
                    ref_speaker: str = "") -> Job:
         """起一个**流式**作业：后端驱动 TTS，语音一段段出来、一段段渲染。
 
@@ -673,7 +673,6 @@ class DigitalHumanService:
         req = tts_bridge.TTSRequest(
             text=text,
             language=language or "auto",
-            speaker=speaker or "",
             ref_speaker=ref_speaker or "",
             volume=max(0.0, min(1.0, float(volume))),
             # SDK 那边静默（不往板子喇叭出声）—— PCM 走订阅流给数字人自己用。

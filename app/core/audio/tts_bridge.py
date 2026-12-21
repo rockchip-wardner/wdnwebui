@@ -79,7 +79,6 @@ class TTSRequest:
     """
     text:        str = ""
     language:    str = "auto"
-    speaker:     str = ""             # SPK_ID (serena / ryan / ...)
     ref_speaker: str = ""             # 空 = default_ref_speaker()
     instruct:    str = ""
     volume:      float = 0.1
@@ -349,7 +348,7 @@ def _queue_module():
         + ", ".join(_TTS_QUEUE_MODULES))
 
 
-def submit_queued(text: str, language: str = "auto", speaker: str = "",
+def submit_queued(text: str, language: str = "auto",
                   ref_speaker: str = "", volume: float = 0.5,
                   tempo: Optional[float] = None,
                   src_end_ts: float = 0.0, src_start_ts: float = 0.0,
@@ -364,11 +363,6 @@ def submit_queued(text: str, language: str = "auto", speaker: str = "",
 
     ⚠️ ``tempo=None``（默认）⇒ **继承队列当前的变速**（``queue_set_tempo``
     设的那个值）；给数值 = 覆盖这一句。
-
-    ⚠️ **``speaker``（内置音色 SPK_ID）和 ``ref_speaker``（参考音色 /
-    voice-clone）是两个不同的 SDK 参数** —— 本板只有参考音色可用 ⇒ 必须
-    走 ``ref_speaker`` ⇒ 混用会让 SDK 跳过音色条件（「not in SPK_ID,
-    skipping」）⇒ **每句话音色都不一样**。
 
     ⚠️ **``cache_key``**（2026-11-26）—— 非空 ⇒ 这句的音频进**预合成
     缓存**（按「媒体时间轴上的位置」索引）⇒ 文件 / 视频源可以「后台一直
@@ -390,7 +384,7 @@ def submit_queued(text: str, language: str = "auto", speaker: str = "",
     q = _queue_module()
     try:
         return q.submit_queued(
-            text=text, language=language, speaker=speaker,
+            text=text, language=language,
             ref_speaker=ref_speaker, volume=volume,
             tempo=tempo, src_end_ts=src_end_ts, src_start_ts=src_start_ts,
             src_start_sec=src_start_sec, stream_id=stream_id,
@@ -422,21 +416,20 @@ def queue_status() -> dict:
 class _SynthJob:
     """``TtsSession.run_queued`` 需要的 job 载体（只要这几个属性）。"""
 
-    __slots__ = ("text", "language", "speaker", "ref_speaker", "volume",
+    __slots__ = ("text", "language", "ref_speaker", "volume",
                  "tempo", "first_window_frames")
 
-    def __init__(self, text: str, language: str, speaker: str,
+    def __init__(self, text: str, language: str,
                  ref_speaker: str, volume: float, first_window_frames: int):
         self.text = text
         self.language = language
-        self.speaker = speaker
         self.ref_speaker = ref_speaker
         self.volume = volume
         self.tempo = 1.0
         self.first_window_frames = first_window_frames
 
 
-def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
+def synthesize_pcm(text: str, language: str = "auto",
                    ref_speaker: str = "", volume: float = 0.5,
                    first_window_frames: int = 0,
                    busy_wait_sec: float = 90.0,
@@ -445,11 +438,6 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
     """合成一句话 ⇒ ``(pcm_float32_bytes, sample_rate)``。
 
     ⚠️ **不落盘、不播放** —— 配音导出要拿到 PCM **自己拼**成一条音轨。
-
-    ⚠️ ``speaker``（内置音色 SPK_ID）和 ``ref_speaker``（参考音色 /
-    voice-clone）是**两个不同的 SDK 参数** —— 本板只有参考音色可用 ⇒
-    混用会让 SDK 跳过音色条件（「not in SPK_ID, skipping」）⇒ **每句话
-    音色都不一样**。
 
     ⚠️ **「TTS 正在运行或正在清理」要重试**（2026-11-26 实测）——
     TTS 卡的 ``run_queued`` 只等「状态不是 RUNNING」⇒ 但 ``start()``
@@ -486,7 +474,7 @@ def synthesize_pcm(text: str, language: str = "auto", speaker: str = "",
 
     import numpy as np
 
-    job = _SynthJob(text, language, speaker, ref_speaker, volume,
+    job = _SynthJob(text, language, ref_speaker, volume,
                     first_window_frames)
     deadline = time.monotonic() + float(busy_wait_sec)
     _retries = 0

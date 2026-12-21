@@ -175,15 +175,6 @@
     cool_lady: "高冷御姐音",
     male_announcer: "男播音员音",
     uncle_bass: "磁性大叔音",
-    vivian: "Vivian · 中文女声",
-    serena: "Serena · 中文女声",
-    uncle_fu: "Uncle Fu · 中文男声",
-    dylan: "Dylan · 北京话男声",
-    eric: "Eric · 四川话男声",
-    ryan: "Ryan · 英文男声",
-    aiden: "Aiden · 英文男声",
-    ono_anna: "Ono Anna · 日文女声",
-    sohee: "Sohee · 韩文女声",
   };
 
   const LANGUAGE_LABELS = {
@@ -324,7 +315,6 @@
     const prev = state.voiceId || storedValue(VOICE_STORE_KEY);
     const groups = [
       ["默认音色", state.voices.filter((v) => v.kind === "ref")],
-      ["内置音色（模型自带）", state.voices.filter((v) => v.kind === "builtin")],
       ["我的音色", state.voices.filter((v) => v.kind === "user")],
     ];
     el.voice.innerHTML = "";
@@ -397,13 +387,7 @@
       play_to: "browser",
     };
     const v = currentVoice();
-    if (v) {
-      // 内置音色走 speaker，参考音色 / 用户音色走 ref_speaker —— 两者同在
-      // SDK 的 speaker_embeddings 表里。两个都发会被 ref_speaker 吃掉，
-      // 选了内置音色也出来默认音色。
-      if (v.kind === "builtin") payload.speaker = v.id;
-      else payload.ref_speaker = v.id;
-    }
+    if (v) payload.ref_speaker = v.id;
     await post(TTS_API + "/start", JSON.stringify(payload),
       { "Content-Type": "application/json" });
     return waitForTts();
@@ -987,13 +971,7 @@
       form.append("volume", String(Number(el.volume.value) / 100));
     }
     const v = currentVoice();
-    if (v) {
-      // 内置音色走 speaker，参考音色 / 用户音色走 ref_speaker —— 两者同在
-      // SDK 的 speaker_embeddings 表里。两个都发会被 ref_speaker 吃掉，
-      // 选了内置音色也出来默认音色。
-      if (v.kind === "builtin") form.append("speaker", v.id);
-      else form.append("ref_speaker", v.id);
-    }
+    if (v) form.append("ref_speaker", v.id);
 
     try {
       const data = await post(API + "/speak-text", form);
