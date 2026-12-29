@@ -1684,6 +1684,7 @@ async def cluster_infer_dispatch(
                 if not _cur_wav or not _os.path.isfile(_cur_wav):
                     try:
                         from wdnapps_audio_chat.cards.tts.service import (
+                            ensure_higgs_voice_local,
                             higgs_default_voice,
                             higgs_voice_meta,
                             higgs_voice_ref_path,
@@ -1692,7 +1693,7 @@ async def cluster_infer_dispatch(
                             str(options.get("ref_speaker") or "").strip()
                             or higgs_default_voice()
                         )
-                        _hp = higgs_voice_ref_path(_hv) if _hv else None
+                        _hp = (higgs_voice_ref_path(_hv) or ensure_higgs_voice_local(_hv)) if _hv else None
                         if _hp is None:
                             _hv = higgs_default_voice()
                             _hp = higgs_voice_ref_path(_hv) if _hv else None
