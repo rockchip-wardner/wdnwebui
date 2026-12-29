@@ -7,9 +7,27 @@ import array
 import io
 import json
 import math
+import os
 import sys
 import wave
 from pathlib import Path
+
+
+def _import_piper():
+    try:
+        from piper_tts import PiperVoice, SynthesisConfig
+    except ImportError:
+        from piper import PiperVoice, SynthesisConfig
+    return PiperVoice, SynthesisConfig
+
+
+def _configure_offline_hf_cache(model_path: Path) -> None:
+    """Point transformers at the shared read-only cache inside the TTS root."""
+    hf_cache = model_path.parent.parent / "hf-cache"
+    if hf_cache.is_dir():
+        os.environ.setdefault("HF_HOME", str(hf_cache))
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 
 def read_wav(source) -> tuple[tuple[int, int, int], bytes]:
@@ -66,10 +84,10 @@ def main() -> int:
     if pause_seconds < 0:
         raise RuntimeError("pause_seconds 不能为负")
 
-    from piper import PiperVoice, SynthesisConfig
-
     model_path = Path(request["model"])
     config_path = Path(request["model_config"])
+    _configure_offline_hf_cache(model_path)
+    PiperVoice, SynthesisConfig = _import_piper()
     voice = PiperVoice.load(
         model_path,
         config_path=config_path,

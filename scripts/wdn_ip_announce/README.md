@@ -15,7 +15,7 @@ sudo ./install_autostart.sh
 
 安装脚本会：
 
-1. 调用 `scripts/setup_tts_runtime.sh`，在 `/opt/wdn-ip-announce-tts/` 准备 Piper 环境和中文模型；若该目录已存在则跳过下载。
+1. 调用 `scripts/setup_tts_runtime.sh`，在 `/opt/wdn-ip-announce-tts/` 准备 Piper（含 `[zh]` 中文音素化依赖）、中文模型、`g2pW` 与分词器离线缓存；若已完整就绪则跳过下载。
 2. 调用 `scripts/wdn_ip_announce/install.sh`，把程序安装到 `/opt/wdn-ip-announce/`，写入 `/etc/wdn-ip-announce.json`、systemd 单元和 `/usr/local/bin/wdn-ip-announce`，并启用开机启动。
 
 只安装或卸载本功能（不影响 wdnwebui 服务）：

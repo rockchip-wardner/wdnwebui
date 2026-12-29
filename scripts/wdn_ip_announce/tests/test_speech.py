@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from wdn_ip_announce.engine import Announcement, SpeechItem
 from wdn_ip_announce.speech import (
@@ -8,6 +10,7 @@ from wdn_ip_announce.speech import (
     SpeechError,
     build_tts_segments,
 )
+from wdn_ip_announce.tts_worker import _configure_offline_hf_cache
 
 
 def texts(segments):
@@ -89,6 +92,19 @@ class TtsTextTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SpeechError):
                 tts.write_wav(Announcement((), True, "test"), Path(tmp) / "x.wav")
+
+    def test_worker_configures_shared_offline_hf_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "models" / "zh_CN-huayan-medium.onnx"
+            hf_cache = root / "hf-cache"
+            model.parent.mkdir(parents=True)
+            hf_cache.mkdir()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                _configure_offline_hf_cache(model)
+                self.assertEqual(os.environ.get("HF_HOME"), str(hf_cache))
+                self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+                self.assertEqual(os.environ.get("TRANSFORMERS_OFFLINE"), "1")
 
 
 if __name__ == "__main__":

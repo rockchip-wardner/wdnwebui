@@ -12,8 +12,16 @@ import wave
 from pathlib import Path
 
 
+def _import_piper():
+    try:
+        from piper_tts import PiperVoice, SynthesisConfig
+    except ImportError:
+        from piper import PiperVoice, SynthesisConfig
+    return PiperVoice, SynthesisConfig
+
+
 def synthesize(voice, text: str, scale: float) -> tuple[int, array.array]:
-    from piper import SynthesisConfig
+    _, SynthesisConfig = _import_piper()
 
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav_out:
@@ -105,7 +113,7 @@ def main() -> int:
     parser.add_argument("--pause", type=float, default=0.30)
     args = parser.parse_args()
 
-    from piper import PiperVoice
+    PiperVoice, _ = _import_piper()
 
     voice = PiperVoice.load(
         args.model,
