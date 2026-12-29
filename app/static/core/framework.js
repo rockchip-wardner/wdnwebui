@@ -287,6 +287,12 @@
       } catch (_) { /* best-effort */ }
     },
 
+    // 自动退出：仅清内存 _current，保留 compute.autostart
+    _softExit() {
+      this._current = null;
+      this._stopPolling();
+    },
+
     _startPolling() {
       if (this._pollHandle) return;
       this._pollHandle = setInterval(() => this._evaluate(), 1000);
@@ -1048,6 +1054,7 @@
           try { window.WizardState.unmount(); } catch (_) {}
         }
         ActivateManager._exit();
+        UsageLeaseManager.release(leavePage);
         const cp = currentPage();
         if (window.WizardState?.clearAll) {
           // 第一道:扫 localStorage 删该 appId 命名空间下所有 wizard
@@ -1363,6 +1370,239 @@
     }
   }
 
+  // 算力选定占用租约心跳 + 连续 5 分钟无推理自动退出
+  const UsageLeaseManager = {
+    _clientId: "",
+    _activeApp: "",
+    _hbTimer: null,
+    _tickTimer: null,
+    _lastIdle: null, // { appId, inFlight, idleSec, limitSec, syncedAtMs }
+    _exiting: false,
+
+    _getClientId() {
+      if (this._clientId) return this._clientId;
+      try {
+        let id = window.sessionStorage?.getItem("wdn.usage.client_id") || "";
+        if (!id) {
+          id = (window.crypto && typeof window.crypto.randomUUID === "function")
+            ? window.crypto.randomUUID()
+            : ("tab-" + Math.random().toString(36).slice(2) + Date.now().toString(36));
+          window.sessionStorage?.setItem("wdn.usage.client_id", id);
+        }
+        this._clientId = id;
+        return id;
+      } catch (_) {
+        this._clientId = "tab-" + Math.random().toString(36).slice(2);
+        return this._clientId;
+      }
+    },
+
+    _appTitle(appId) {
+      const m = (window.__APP_MANIFESTS__?.cards || []).find((x) => x && x.id === appId);
+      return (m && m.title) || appId || "";
+    },
+
+    _effectiveAppId() {
+      const cur = currentPage();
+      if (cur === "apps") return "";
+      if (DemoGuard._isDemoPage(cur)) return cur;
+      const kept = ActivateManager._current || "";
+      return (kept && DemoGuard._isDemoPage(kept)) ? kept : "";
+    },
+
+    _collectTargets(appId) {
+      if (!appId) return [];
+      const pageEl = document.getElementById("page-" + appId);
+      if (!pageEl) return [];
+      if (typeof window.getActiveModelPickTargetsForPage === "function") {
+        return window.getActiveModelPickTargetsForPage(pageEl);
+      }
+      return [];
+    },
+
+    init() {
+      this._getClientId();
+      window.addEventListener("wdn:model-pick-change", () => {
+        if (this._effectiveAppId()) this.beatNow();
+      });
+      // 语音生成 / 图文内容审查的顶部模型下拉切换时立即刷新占用租约
+      document.addEventListener("change", (ev) => {
+        const id = ev.target && ev.target.id;
+        if (id === "tts-model" || id === "cr-model-select") {
+          if (this._effectiveAppId()) this.beatNow();
+        }
+      });
+      if (!this._hbTimer) {
+        this._hbTimer = setInterval(() => this.beatNow(), 5000);
+      }
+      if (!this._tickTimer) {
+        this._tickTimer = setInterval(() => this._renderIdleCountdown(), 1000);
+      }
+      this.onNavigated();
+    },
+
+    onNavigated() {
+      const nextApp = this._effectiveAppId();
+      if (this._activeApp && this._activeApp !== nextApp) {
+        this.release(this._activeApp);
+      }
+      this._activeApp = nextApp;
+      if (!nextApp) {
+        this._lastIdle = null;
+        this._clearCountdownBadges();
+        return;
+      }
+      this.beatNow();
+    },
+
+    async beatNow() {
+      if (this._exiting) return;
+      const appId = this._effectiveAppId();
+      if (!appId) {
+        if (this._activeApp) {
+          this.release(this._activeApp);
+          this._activeApp = "";
+        }
+        this._lastIdle = null;
+        this._clearCountdownBadges();
+        return;
+      }
+      this._activeApp = appId;
+      const targets = this._collectTargets(appId);
+      try {
+        const r = await fetch("/api/compute/usage/heartbeat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_id: this._getClientId(),
+            app_id: appId,
+            app_title: this._appTitle(appId),
+            targets,
+          }),
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (!data || this._effectiveAppId() !== appId) return;
+        this._lastIdle = {
+          appId,
+          inFlight: Number(data.in_flight || 0),
+          idleSec: Number(data.idle_seconds || 0),
+          limitSec: Number(data.idle_limit_seconds || 300),
+          syncedAtMs: Date.now(),
+        };
+        this._renderIdleCountdown();
+        if (data.should_exit) {
+          await this._autoExitIdleApp(appId);
+        }
+      } catch (_) { /* best-effort */ }
+    },
+
+    release(appId) {
+      const cid = this._getClientId();
+      const body = JSON.stringify(appId ? { client_id: cid, app_id: appId } : { client_id: cid });
+      if (!appId || appId === this._activeApp) {
+        this._lastIdle = null;
+        this._clearCountdownBadges();
+      }
+      try {
+        if (typeof navigator.sendBeacon === "function") {
+          navigator.sendBeacon("/api/compute/usage/release", new Blob([body], { type: "application/json" }));
+        } else {
+          fetch("/api/compute/usage/release", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+            keepalive: true,
+          }).catch(() => {});
+        }
+      } catch (_) { /* ignore */ }
+    },
+
+    _clearCountdownBadges() {
+      document.querySelectorAll(".idle-countdown-pill").forEach((el) => {
+        el.style.display = "none";
+      });
+    },
+
+    _renderIdleCountdown() {
+      const st = this._lastIdle;
+      const cur = currentPage();
+      if (!st || !st.appId || st.inFlight > 0 || cur !== st.appId) {
+        this._clearCountdownBadges();
+        return;
+      }
+      const elapsedSinceSync = Math.max(0, (Date.now() - st.syncedAtMs) / 1000);
+      const idleNow = st.idleSec + elapsedSinceSync;
+      const rem = Math.max(0, Math.ceil(st.limitSec - idleNow));
+      if (rem > 60) {
+        this._clearCountdownBadges();
+        return;
+      }
+      const pageEl = document.getElementById("page-" + st.appId);
+      const meta = pageEl && pageEl.querySelector(".page-header .header-meta");
+      if (!meta) return;
+      let pill = meta.querySelector(".idle-countdown-pill");
+      if (!pill) {
+        pill = document.createElement("span");
+        pill.className = "idle-countdown-pill";
+        const backBtn = meta.querySelector(".back-home-btn");
+        if (backBtn) meta.insertBefore(pill, backBtn);
+        else meta.appendChild(pill);
+      }
+      const mm = Math.floor(rem / 60);
+      const ss = String(rem % 60).padStart(2, "0");
+      pill.textContent = `⏱ 闲置 ${mm}:${ss} 后自动退出`;
+      pill.title = "连续 5 分钟未执行推理任务将自动退回应用面板并释放算力占用";
+      pill.style.display = "";
+    },
+
+    _showIdleExitToast(appTitle, limitSec) {
+      document.querySelectorAll(".idle-exit-toast").forEach((el) => el.remove());
+      const mins = Math.max(1, Math.round((limitSec || 300) / 60));
+      const toast = document.createElement("div");
+      toast.className = "idle-exit-toast";
+      const txt = document.createElement("span");
+      txt.textContent = `「${appTitle}」连续 ${mins} 分钟未执行推理任务，已自动退出至应用面板并释放算力占用。`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "知道了";
+      btn.addEventListener("click", () => toast.remove());
+      toast.appendChild(txt);
+      toast.appendChild(btn);
+      document.body.appendChild(toast);
+      setTimeout(() => { try { toast.remove(); } catch (_) {} }, 12000);
+    },
+
+    async _autoExitIdleApp(appId) {
+      if (this._exiting) return;
+      this._exiting = true;
+      const appTitle = this._appTitle(appId);
+      const limitSec = (this._lastIdle && this._lastIdle.limitSec) || 300;
+      try {
+        if (!DemoGuard.keepsRunning(appId) && DemoGuard.isActive(appId)) {
+          try { await DemoGuard.stopAndClear(appId); } catch (_) {}
+        }
+        DemoGuard._activeApp = null;
+        if (window.WizardState?.unmount) {
+          try { window.WizardState.unmount(); } catch (_) {}
+        }
+        // 保留 compute.autostart，仅退出当前会话页面并释放算力占用
+        ActivateManager._softExit();
+        this.release(appId);
+        this._activeApp = "";
+        this._lastIdle = null;
+        this._clearCountdownBadges();
+        if (currentPage() === appId) {
+          location.hash = "#/";
+        }
+        this._showIdleExitToast(appTitle, limitSec);
+      } finally {
+        this._exiting = false;
+      }
+    },
+  };
+  window.UsageLeaseManager = UsageLeaseManager;
+
   function onReady() {
     initSidebar();
     renderAppPanel();
@@ -1375,6 +1615,7 @@
     wireWizardModeButtons();
     updateBackHomeLabels();
     onHashChange();
+    UsageLeaseManager.init();
     // Boot 后端记着的 active_app(若有)→ 直接跳过去。必须在第一次
     // onHashChange 之后调,否则会被 hashchange 覆盖成 #apps 状态。
     ActivateManager.bootRestore();
@@ -1386,12 +1627,17 @@
     onHashChange();
     // 跟踪新页面是否需要更新 _active_app(hash 改完 → evaluate)。
     ActivateManager.onNavigated();
+    UsageLeaseManager.onNavigated();
   });
   window.addEventListener("demoguard:active-change", updateBackHomeLabels);
   // 关 tab / 刷页时 best-effort 告诉后端"我已离开"。keepalive 让请求
   // 在 unload 后还能送达(浏览器限制不一定靠谱,见 manifest 注释)。
   window.addEventListener("beforeunload", () => {
     ActivateManager.onBeforeUnload();
+    UsageLeaseManager.release();
+  });
+  window.addEventListener("pagehide", () => {
+    UsageLeaseManager.release();
   });
 
   if (document.readyState === "loading") {

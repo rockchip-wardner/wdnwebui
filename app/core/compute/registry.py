@@ -83,6 +83,17 @@ def _resolve_compute_mode() -> str:
     return "subprocess"
 
 
+def _legacy_dds_lan_enabled() -> bool:
+    """Whether legacy FastDDS cross-board LAN peer adoption is enabled.
+
+    Disabled by default: LAN discovery, real-time state sync, and remote
+    model control now run on :mod:`app.core.compute.cluster` (UDP beacon +
+    HTTPS control plane). Set ``WDN_LEGACY_DDS_LAN=1`` only if diagnosing
+    the deprecated FastDDS LAN adoption path.
+    """
+    return _os.environ.get("WDN_LEGACY_DDS_LAN", "").strip() == "1"
+
+
 # --------------------------------------------------------------------------- #
 # 算力卡位（model slot）                                                        #
 # --------------------------------------------------------------------------- #
@@ -1410,6 +1421,11 @@ class SessionHandle:
     npu_indices: tuple = ()
     #: **同一张卡上的第几份**（0 起）。见类注释。
     replica: int = 0
+    #: wdn-cluster 节点元信息（本机或远端板子）。
+    node_id: str = ""
+    device_name: str = ""
+    peer_ip: str = ""
+    target_id: str = ""
 
     @property
     def worker_key(self) -> str:
@@ -1490,6 +1506,9 @@ class ComputeRegistry:
         # 单进程 uvicorn 下并发 DELETE 只能在事件循环里排队,轮到第二个
         # 时实例已不在(npu_index 也被乐观写重置成 -1) → 误报 404。
         self._recently_stopped: dict[Tuple[str, int], float] = {}
+        # wdn-cluster 跨板 HTTPS 推理会话缓存: (node_id, model_id, npu_index, replica) -> RemoteHTTPSession
+        self._remote_http_sessions: dict[Tuple[str, str, int, int], Any] = {}
+        self._remote_http_lock = threading.Lock()
         self._mode: str = _resolve_compute_mode()
         self._migrate_legacy_capability_types()
         self._migrate_legacy_preset_names()
@@ -1572,7 +1591,7 @@ class ComputeRegistry:
                 # probe 这一刻还是空字符串。改用 RPC probe 反向验证:
                 # 对每个 MODEL_PRESETS 探一次 ``wdndds/rpc/<model_id>``,
                 # 能拿到 info 的就是该 peer 提供的服务。
-                if discovered:
+                if discovered and _legacy_dds_lan_enabled():
                     self._maybe_adopt_from_peer()
             self._hub.set_peer_listener(_on_peer)
             LOG.info(
@@ -2175,6 +2194,16 @@ class ComputeRegistry:
     # ------------------------------------------------------------------ #
     # Error state management                                            #
     # ------------------------------------------------------------------ #
+    def _notify_cluster_change(self, reason: str = "") -> None:
+        """Notify ClusterManager that local compute state changed."""
+        try:
+            from app.core.compute.cluster import peek_cluster_manager
+            cm = peek_cluster_manager()
+            if cm is not None:
+                cm.notify_state_changed(reason)
+        except Exception:  # noqa: BLE001
+            pass
+
     def clear_error(self, model_id: Optional[str] = None) -> int:
         """清空一个（或全部）错误实例的 ``error`` 字段并把状态翻回
         ``not_loaded``，让 UI 上的红色 banner 消失、用户可以从 toggle
@@ -2196,11 +2225,121 @@ class ComputeRegistry:
                 inst.status = "not_loaded"
                 inst.stderr_full = ""
                 cleared += 1
+        if cleared:
+            self._notify_cluster_change("clear_error")
         return cleared
 
     # ------------------------------------------------------------------ #
     # Snapshot                                                           #
     # ------------------------------------------------------------------ #
+    def _decorate_snapshot_entries(
+        self, services: list[dict], instances: list[dict],
+    ) -> list[int]:
+        """Attach card requirements, spec metadata, and live usage metrics."""
+        from app.core.compute.usage import get_usage_manager
+
+        usage = get_usage_manager()
+        ep_cards = self.model_cards()
+        ep_cnt = len(ep_cards)
+        for item in services:
+            mid = item.get("model_id") or ""
+            ev = self.evaluate_device_requirements(mid, ep_card_count=ep_cnt)
+            item["requires_cards"] = self.effective_requires_cards(mid, ev=ev)
+            item["requires_devices"] = int(ev.get("total_devices") or 1)
+            item["card_requirements"] = ev
+            preset = MODEL_PRESETS.get(mid) if mid else None
+            if isinstance(preset, dict):
+                if preset.get("spec_factory"):
+                    item["spec_factory"] = str(preset["spec_factory"])
+                if preset.get("infer_timeout_s"):
+                    item["infer_timeout_s"] = float(preset["infer_timeout_s"])
+            if item.get("_source") != "adopted":
+                item.update(usage.model_summary(mid))
+        for item in instances:
+            mid = item.get("model_id") or ""
+            ev = self.evaluate_device_requirements(mid, ep_card_count=ep_cnt)
+            item["requires_cards"] = self.effective_requires_cards(mid, ev=ev)
+            item["requires_devices"] = int(ev.get("total_devices") or 1)
+            item["card_requirements"] = ev
+            preset = MODEL_PRESETS.get(mid) if mid else None
+            if isinstance(preset, dict):
+                if preset.get("spec_factory"):
+                    item["spec_factory"] = str(preset["spec_factory"])
+                if preset.get("infer_timeout_s"):
+                    item["infer_timeout_s"] = float(preset["infer_timeout_s"])
+            if _is_local_instance(item.get("_source")):
+                item.update(usage.instance_stats(
+                    mid, item.get("npu_index"), int(item.get("replica") or 0)
+                ))
+        return ep_cards
+
+    def local_cluster_snapshot(self, telemetry: Optional[dict] = None) -> dict:
+        """Authoritative local-only compute snapshot for ``GET /api/cluster/state``."""
+        from app.core.compute.cluster import CLUSTER_VERSION, get_cluster_manager
+
+        autostart_npus = _autostart_npu_map()
+        with self._lock:
+            instances = [
+                _with_autostart_markers(inst.to_dict(), autostart_npus)
+                for inst in self._instances.values()
+                if _is_local_instance(inst._source)
+            ]
+
+        cards = [
+            {
+                "npu_index": c["npu_index"],
+                "device_id": c["device_id"],
+                "raw_index": c.get("raw_index"),
+            }
+            for c in self.list_cards()
+        ]
+        per_card_mb, total_mb, _remote_mb = _local_memory_usage(instances)
+        local_running_count = sum(1 for i in instances if i["status"] == "running")
+        local_loading_count = sum(1 for i in instances if i["status"] == "loading")
+        local_error_count = sum(1 for i in instances if i["status"] == "error")
+
+        services = [
+            s for s in self.list_with_source()
+            if s.get("_source") != "adopted"
+        ]
+        _ep_cards = self._decorate_snapshot_entries(services, instances)
+
+        estimated_per_model = {
+            mid: preset.get("estimated_init_seconds", DEFAULT_ESTIMATED_INIT_SECONDS)
+            for mid, preset in MODEL_PRESETS.items()
+        }
+        cm = get_cluster_manager()
+        return {
+            "protocol_version": CLUSTER_VERSION,
+            "node_id": cm.node_id,
+            "boot_id": cm.boot_id,
+            "device_name": _read_device_name(),
+            "hostname": socket.gethostname(),
+            "scheme": cm.http_scheme,
+            "port": cm.http_port,
+            "state_rev": cm.state_rev,
+            "timestamp": time.time(),
+            "cards": cards,
+            "cards_failed": self.cards_failed_reason(),
+            "model_cards": _ep_cards,
+            "card_count": len(_ep_cards),
+            "services": services,
+            "instances": instances,
+            "total_memory_mb": total_mb,
+            "per_card_memory_mb": per_card_mb,
+            "local_running_count": local_running_count,
+            "local_loading_count": local_loading_count,
+            "local_error_count": local_error_count,
+            "estimated_init_seconds_per_model": estimated_per_model,
+            "default_estimated_init_seconds": DEFAULT_ESTIMATED_INIT_SECONDS,
+            "preset_order": sorted(
+                MODEL_PRESETS,
+                key=lambda mid: (MODEL_PRESETS[mid].get("display_order", 9999), mid),
+            ),
+            "models_root": _models_root_str(),
+            "telemetry": telemetry or {},
+        }
+
     def snapshot(self) -> dict:
         autostart_npus = _autostart_npu_map()
         with self._lock:
@@ -2246,25 +2385,7 @@ class ComputeRegistry:
                                    if i["status"] == "error" and i.get("_source") == "adopted")
         capabilities = self.list_active_capabilities()
         services = self.list_with_source()
-        # ⭐ 设备拓扑要求（EP 协卡 + 本机 NPU）—— ``requires_cards`` 只数
-        #    EP 协卡，而有些模型还要占住**第三个 NPU 设备**（Qwen-Image-2.1
-        #    的 VAE 独占第三张卡，或本机 RK3588 的 NPU）⇒ 算力页要按
-        #    **总设备数**展示，并且不满足时**不允许运行**。
-        _ep_cards = self.model_cards()
-        for _svc in services:
-            _ev = self.evaluate_device_requirements(
-                _svc.get("model_id") or "", ep_card_count=len(_ep_cards))
-            _svc["requires_cards"] = self.effective_requires_cards(
-                _svc.get("model_id") or "", ev=_ev)
-            _svc["requires_devices"] = int(_ev.get("total_devices") or 1)
-            _svc["card_requirements"] = _ev
-        for _inst in instances:
-            _ev = self.evaluate_device_requirements(
-                _inst.get("model_id") or "", ep_card_count=len(_ep_cards))
-            _inst["requires_cards"] = self.effective_requires_cards(
-                _inst.get("model_id") or "", ev=_ev)
-            _inst["requires_devices"] = int(_ev.get("total_devices") or 1)
-            _inst["card_requirements"] = _ev
+        self._decorate_snapshot_entries(services, instances)
         # v0.15: 不再产出 queued 计数 —— not_loaded 是默认态,顶部再报是
         # 重复 + "排队"在中文里易误读。
 
@@ -2276,11 +2397,8 @@ class ComputeRegistry:
             reason = ""
             if spec.requires_capability:
                 try:
-                    # ⚠️⚠️ **只许本机**（2026-12-01）—— 与
-                    # ``tools/registry.py`` 的暴露面判据一致（都只认本机）
-                    # ⇒ 别把「只有对端有」的工具标成 available。
                     self.get_session(spec.requires_capability,
-                                     include_remote=False)
+                                     include_remote=True)
                 except RuntimeError as e:
                     available = False
                     reason = str(e)
@@ -2298,7 +2416,26 @@ class ComputeRegistry:
             for mid, preset in MODEL_PRESETS.items()
         }
         model_cards = self.model_cards()
+        from app.core.compute.cluster import peek_cluster_manager
+        cm = peek_cluster_manager()
+        peers = cm.list_peer_snapshots() if cm is not None else []
+        if peers:
+            remote_running_count += sum(int(p.get("running_count") or 0) for p in peers)
+            remote_loading_count += sum(int(p.get("loading_count") or 0) for p in peers)
+            remote_error_count += sum(int(p.get("error_count") or 0) for p in peers)
+            remote_mb += sum(int(p.get("total_memory_mb") or 0) for p in peers)
+            running_count = local_running_count + remote_running_count
+            error_count = local_error_count + remote_error_count
+            loaded_count = (
+                local_running_count + local_loading_count
+                + remote_running_count + remote_loading_count
+            )
         return {
+            "node_id":           cm.node_id if cm is not None else "",
+            "device_name":       _read_device_name(),
+            "local_ip":          _get_local_ip(),
+            "state_rev":         cm.state_rev if cm is not None else 0,
+            "peers":             peers,
             "cards":             cards,
             "cards_failed":      self.cards_failed_reason(),
             # 能跑 rknn 模型的卡（= 卡号列表，0 起连续）。``cards`` 现在
@@ -2410,6 +2547,22 @@ class ComputeRegistry:
                 # 带 --npu 启动时短暂停在这个状态，见 boot autostart 日志）。
                 if inst.status in ("loading", "not_loaded"):
                     out.append(inst.model_id)
+        # 也包含在线局域网节点上正在加载（loading）的对应能力模型
+        try:
+            from app.core.compute.cluster import get_cluster_manager
+            for peer in get_cluster_manager().list_peer_snapshots():
+                if not peer.get("online"):
+                    continue
+                for pi in (peer.get("instances") or []):
+                    if pi.get("status") != "loading":
+                        continue
+                    caps = pi.get("capability_types") or []
+                    if capability_type in caps:
+                        mid = str(pi.get("model_id") or "")
+                        if mid and mid not in out:
+                            out.append(mid)
+        except Exception:  # noqa: BLE001
+            pass
         return out
 
     def list_hardware_capabilities(self) -> list[dict]:
@@ -2482,6 +2635,7 @@ class ComputeRegistry:
             self._instances[inst.key] = inst
         LOG.info("registered errored instance: %s status=error err=%r",
                  inst.model_id, inst.error[:200])
+        self._notify_cluster_change("register_error")
 
     def _spawn_compute_worker(self, model_id: str,
                             allow_adopt: bool = True,
@@ -2681,6 +2835,7 @@ class ComputeRegistry:
             )
             inst._probe_thread = probe
             probe.start()
+            self._notify_cluster_change("spawn_adopt_local")
             return inst
         # 2. 让 ensure_worker_for_model 阶段不重复进入。Same card-aware rule as
         # upstream: an instance on a *different* card must not short-circuit
@@ -2862,6 +3017,7 @@ class ComputeRegistry:
 
         with self._lock:
             self._instances[inst.key] = inst
+        self._notify_cluster_change("spawn")
         LOG.info("spawned compute_worker for %s (pid=%d)",
                  model_id, proc.pid)
         return inst
@@ -3530,6 +3686,7 @@ class ComputeRegistry:
         # 见 _ensure_probe_thread 的注释。
         self._ensure_probe_thread(inst)
         inst._bind_inflight = True
+        self._notify_cluster_change("bind_loading")
 
         def _run_load():
             # v0.14.3: capture the RPC client at thread start. If the
@@ -3678,6 +3835,7 @@ class ComputeRegistry:
                 # 从此刻起是**本轮**的，probe 不再需要把它的 error 当残留。
                 with self._lock:
                     inst._load_pending = False
+                self._notify_cluster_change("bind_finished")
                 LOG.debug(
                     "compute_registry: _run_load done model=%s npu=%d "
                     "final_status=%s thread=%s",
@@ -3758,6 +3916,13 @@ class ComputeRegistry:
     def _unload_one(self, inst: ModelInstance, teardown: bool) -> None:
         """对单个实例跑 unload RPC + 状态回收(见 unload_instance)。"""
         model_id = inst.model_id
+        old_npu = inst.npu_index
+        old_rep = int(inst.replica or 0)
+        try:
+            from app.core.compute.usage import get_usage_manager
+            get_usage_manager().clear_instance(model_id, old_npu, old_rep)
+        except Exception:  # noqa: BLE001
+            pass
         if inst.rpc_client is not None:
             try:
                 # unload_handler 立即返回 {"status": "unloaded"}。5s 足够。
@@ -3800,6 +3965,7 @@ class ComputeRegistry:
             LOG.debug(
                 "unload %s (npu=%s): rpc_client teardown deferred to caller",
                 model_id, inst.npu_index)
+        self._notify_cluster_change("unload")
 
     def stop_instance_local(self, model_id: str,
                             npu_index: Optional[int] = None,
@@ -3873,11 +4039,13 @@ class ComputeRegistry:
         # 当成可复用的窗口。
         inst._stop_depth += 1
         inst._stop_npu = inst.npu_index
+        self._notify_cluster_change("stopping")
         try:
             self._stop_inst_body(model_id, inst)
         finally:
             inst._stop_depth -= 1
             inst._stop_npu = -1
+            self._notify_cluster_change("stopped")
 
     def _stop_inst_body(self, model_id: str, inst: ModelInstance) -> None:
         """_stop_inst 的主体(见 :meth:`_stop_inst`)。"""
@@ -4185,6 +4353,9 @@ class ComputeRegistry:
                 # slightly lossy, but it survives FastDDS's builtin
                 # UDPv4/TCPv4 transports on the LAN hop.
                 is_remote=(inst._source == "adopted"),
+                npu_index=inst.npu_index,
+                replica=int(inst.replica or 0),
+                inst_ref=inst,
             )
             inst.llm_session = inst.rpc_session_proxy
         except Exception as e:  # noqa: BLE001
@@ -4609,6 +4780,7 @@ class ComputeRegistry:
                 if refresh_model_presets():
                     LOG.info("the installed model set changed, the compute card list was updated: %s",
                              sorted(MODEL_PRESETS.keys()))
+                    self._notify_cluster_change("models_changed")
             except Exception as e:  # noqa: BLE001
                 LOG.warning("rescanning the model directory failed: %s", e)
 
@@ -4732,23 +4904,26 @@ class ComputeRegistry:
         # second one here — it would race the fire-and-forget spawn
         # threads (see the docstring).
 
-        # v0.8.24: 后台 daemon 再扫一次 peer。boot probe 接受首个 responder,
-        # 如果本机已有 /proc orphan(cshim 路由非确定),LAN peer 可能漏掉。
-        threading.Thread(
-            target=self._discover_additional_peers,
-            name="compute-peer-discovery",
-            daemon=True,
-        ).start()
+        # Start the LAN cluster discovery & real-time state sync manager
+        # (UDP multicast/broadcast beacon + HTTPS state/control plane).
+        try:
+            from app.core.compute.cluster import get_cluster_manager
+            get_cluster_manager().start(self, device_name_fn=_read_device_name)
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("ClusterManager start failed: %s", e)
 
-        # v0.8.29：后台 daemon 对每个 adopted LAN peer 主动发一次 ``info``
-        # RPC，把 SEDP/SPDP endpoint 匹配提前到 boot 阶段 —— 否则用户
-        # 首次调用（TTS 长文本）会在 cshim Requester discovery race 上
-        # 卡 120s。详见 :meth:`_warm_adopted_workers`。
-        threading.Thread(
-            target=self._warm_adopted_workers,
-            name="compute-prewarm-adopted",
-            daemon=True,
-        ).start()
+        if _legacy_dds_lan_enabled():
+            # Deprecated FastDDS LAN peer probe/prewarm (opt-in only).
+            threading.Thread(
+                target=self._discover_additional_peers,
+                name="compute-peer-discovery",
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._warm_adopted_workers,
+                name="compute-prewarm-adopted",
+                daemon=True,
+            ).start()
 
     def _warm_adopted_workers(self) -> None:
         """v0.8.29：boot 时 pre-warm adopted LAN peer 的 cshim Requester。
@@ -5109,6 +5284,23 @@ class ComputeRegistry:
         ``stop_all_local`` is intentionally NOT called.
         """
         try:
+            with self._remote_http_lock:
+                for _rs in self._remote_http_sessions.values():
+                    try:
+                        _rs.close()
+                    except Exception:
+                        pass
+                self._remote_http_sessions.clear()
+        except Exception:
+            pass
+        try:
+            from app.core.compute.cluster import peek_cluster_manager
+            cm = peek_cluster_manager()
+            if cm is not None:
+                cm.stop()
+        except Exception:
+            pass
+        try:
             if self._hub is not None:
                 self._hub.close()
         except Exception:
@@ -5184,6 +5376,7 @@ class ComputeRegistry:
                                 if err:
                                     parts.append(f"stderr: {err[:1500]}")
                                 inst.error = "\n".join(parts)
+                        self._notify_cluster_change("worker_exited")
                         LOG.warning(
                             "compute_worker for %s @ npu=%d exited rc=%d; "
                             "stderr (last 800 chars):\n%s",
@@ -5294,6 +5487,9 @@ class ComputeRegistry:
                     if cleaned_sizes != inst.available_image_sizes:
                         with self._lock:
                             inst.available_image_sizes = cleaned_sizes
+                    prev_status = inst.status
+                    prev_npu = inst.npu_index
+                    prev_cards = inst.npu_indices
                     if worker_status == "running":
                         with self._lock:
                             inst.status = "running"
@@ -5359,6 +5555,7 @@ class ComputeRegistry:
                             LOG.warning(
                                 "instance %s @ npu=%d → error: %s",
                                 inst.model_id, inst.npu_index, inst.error)
+                            self._notify_cluster_change("probe_error")
                             return
                     if worker_status == "loading":
                         with self._lock:
@@ -5386,6 +5583,10 @@ class ComputeRegistry:
                             inst.status = "missing_model_dir"
                             inst.error = ""
                             inst.finished_at = time.time()
+                    if (inst.status != prev_status
+                            or inst.npu_index != prev_npu
+                            or inst.npu_indices != prev_cards):
+                        self._notify_cluster_change(f"probe_{inst.status}")
 
                 tail = _drain_worker_stderr(inst.proc)
                 if tail:
@@ -5418,38 +5619,121 @@ class ComputeRegistry:
     # ------------------------------------------------------------------ #
     # 消费者 API                                                         #
     # ------------------------------------------------------------------ #
+    def _get_or_create_remote_http_session(
+        self,
+        *,
+        node_id: str,
+        model_id: str,
+        npu_index: int,
+        replica: int,
+        device_name: str = "",
+        peer_ip: str = "",
+        spec_factory: str = "",
+        infer_timeout_s: float = 0.0,
+    ) -> Any:
+        from app.core.compute.cluster import get_cluster_manager
+        from app.core.compute.remote_session import (
+            DEFAULT_INFER_TIMEOUT_S,
+            RemoteHTTPSession,
+        )
+
+        key = (str(node_id), str(model_id), int(npu_index), int(replica))
+        with self._remote_http_lock:
+            existing = self._remote_http_sessions.get(key)
+            if existing is not None and not getattr(existing, "_closed", False):
+                if device_name:
+                    existing.device_name = device_name
+                if peer_ip:
+                    existing.peer_ip = peer_ip
+                return existing
+            timeout_s = (
+                float(infer_timeout_s) + 30.0
+                if infer_timeout_s and float(infer_timeout_s) > 0
+                else DEFAULT_INFER_TIMEOUT_S
+            )
+            sess = RemoteHTTPSession(
+                cluster=get_cluster_manager(),
+                node_id=node_id,
+                model_id=model_id,
+                npu_index=npu_index if npu_index >= 0 else None,
+                replica=replica,
+                device_name=device_name,
+                peer_ip=peer_ip,
+                spec_factory=spec_factory,
+                infer_timeout_s=timeout_s,
+            )
+            self._remote_http_sessions[key] = sess
+            return sess
+
+    def get_local_session_by_target(
+        self,
+        model_id: str,
+        *,
+        npu_index: Optional[int] = None,
+        replica: Optional[int] = None,
+    ) -> Any:
+        """Strictly look up a running LOCAL ``LLMRPCSession`` on this board.
+
+        Used by ``/api/cluster/infer/*`` endpoints so a board serving a remote
+        peer request never re-proxies it to another peer.
+        """
+        mid = (model_id or "").strip()
+        local_first = {"spawned": 0, "adopted_local": 1}
+        with self._lock:
+            candidates = [
+                inst for inst in self._instances.values()
+                if inst.status == "running"
+                and inst._source in ("spawned", "adopted_local")
+                and inst.model_id == mid
+                and inst.rpc_session_proxy is not None
+                and (npu_index is None or inst.npu_index == npu_index)
+                and (replica is None or int(inst.replica or 0) == int(replica))
+            ]
+        if not candidates and (npu_index is not None or replica is not None):
+            # Fallback within the same model_id on this board if exact slot moved.
+            with self._lock:
+                candidates = [
+                    inst for inst in self._instances.values()
+                    if inst.status == "running"
+                    and inst._source in ("spawned", "adopted_local")
+                    and inst.model_id == mid
+                    and inst.rpc_session_proxy is not None
+                ]
+        if not candidates:
+            raise RuntimeError(
+                f"本机模型 {mid!r} (npu={npu_index}, replica={replica}) 当前未在运行"
+            )
+        candidates.sort(key=lambda i: (local_first.get(i._source, 9), i.npu_index, i.replica))
+        return candidates[0].rpc_session_proxy
+
+    def _local_node_meta(self) -> tuple[str, str, str]:
+        try:
+            from app.core.compute.cluster import peek_cluster_manager
+            cm = peek_cluster_manager()
+            if cm is not None:
+                return cm.node_id, cm.device_name(), cm.local_ip()
+        except Exception:  # noqa: BLE001
+            pass
+        return "", "", ""
+
     def list_sessions(self, capability_type: str, *,
                        include_remote: bool = False,
-                       model_id: Optional[str] = None) -> List[SessionHandle]:
+                       model_id: Optional[str] = None,
+                       node_id: Optional[str] = None) -> List[SessionHandle]:
         """Every running endpoint exposing ``capability_type``.
 
-        This is the enumeration a consumer should reach for when it needs
-        to *choose* a card rather than accept whatever is first: the same
-        model may be loaded on card 0 and card 1 at the same time, and a
-        LAN peer may additionally be serving it.
-
-        ``include_remote=False`` (the default) returns **本机** instances
-        only — ``spawned`` / ``adopted_local``. Video consumers pass
-        frames over ``/dev/shm`` path lists, which a peer on another
-        machine cannot read, so they must not silently land on a remote
-        endpoint. Pass ``include_remote=True`` when base64-over-the-wire
-        frames are acceptable (and you want the peer's capacity).
-
-        Ordering: 本机优先 (``spawned`` → ``adopted_local``), then ascending
-        ``npu_index``; remote peers last. Instances whose proxy failed to
-        build are skipped — a half-usable handle is worse than a short
-        list.
-
-        ⚠️⚠️ **同卡多副本的顺序**（2026-12-01 加）—— 排序键**多了一层
-        ``replica``** ⇒ 同卡的第 2 份稳定排在第 1 份**后面**。
-        ⇒ 原来只有 ``(local_first, npu_index)`` ⇒ 同卡多份时它们的相对
-        顺序是**字典插入序**（不稳定）⇒ 谁是「第 2 份」说不清 ⇒
-        「两个消费者各占一份」就没法实现。
-
-        Returns ``[]`` when nothing matches; callers that need the old
-        raise-on-empty behaviour should use :meth:`get_session`.
+        When ``include_remote=True``, returns BOTH local running instances AND
+        running instances discovered on LAN peer boards via ``wdn-cluster``
+        (backed by :class:`RemoteHTTPSession`).
         """
-        local_first = {"spawned": 0, "adopted_local": 1, "adopted": 2}
+        from app.core.compute.remote_session import (
+            make_local_target_id,
+            make_peer_target_id,
+        )
+
+        local_first = {"spawned": 0, "adopted_local": 1, "cluster_peer": 2, "adopted": 3}
+        own_node_id, own_dev_name, own_ip = self._local_node_meta()
+
         with self._lock:
             candidates = [
                 inst for inst in self._instances.values()
@@ -5465,57 +5749,119 @@ class ComputeRegistry:
                                        i.replica))
         out: List[SessionHandle] = []
         for inst in candidates:
+            if node_id and inst._source in ("spawned", "adopted_local") and own_node_id and node_id != own_node_id:
+                continue
             pid = 0
             if inst.proc is not None and inst.proc.pid:
                 pid = inst.proc.pid
             elif isinstance(inst._peer_pid, int):
                 pid = inst._peer_pid
+            is_rem = (inst._source == "adopted")
+            rep = int(inst.replica or 0)
             out.append(SessionHandle(
                 model_id=inst.model_id,
                 npu_index=inst.npu_index,
                 npu_indices=tuple(inst.npu_indices or ()),
                 source=inst._source,
                 pid=pid,
-                is_remote=(inst._source == "adopted"),
+                is_remote=is_rem,
                 session=inst.rpc_session_proxy,
-                replica=int(inst.replica or 0),
+                replica=rep,
+                node_id=own_node_id if not is_rem else "",
+                device_name=own_dev_name if not is_rem else (inst._peer_name or ""),
+                peer_ip=own_ip if not is_rem else "",
+                target_id=make_local_target_id(inst.model_id, inst.npu_index, rep) if not is_rem else "",
+            ))
+
+        if include_remote:
+            try:
+                from app.core.compute.cluster import peek_cluster_manager
+                cm = peek_cluster_manager()
+                peers = cm.list_peer_snapshots() if cm is not None else []
+            except Exception:  # noqa: BLE001
+                peers = []
+            seen_remote: set[tuple] = set()
+            for peer in peers:
+                pnid = str(peer.get("node_id") or "").strip()
+                if not pnid or (node_id and pnid != node_id):
+                    continue
+                pname = str(peer.get("device_name") or peer.get("hostname") or peer.get("ip") or pnid)
+                pip = str(peer.get("ip") or "")
+                raw_insts = peer.get("instances") or peer.get("services") or []
+                for pi in raw_insts:
+                    if not isinstance(pi, dict):
+                        continue
+                    if pi.get("status") != "running":
+                        continue
+                    pmid = str(pi.get("model_id") or "").strip()
+                    if not pmid or (model_id is not None and pmid != model_id):
+                        continue
+                    pcaps = pi.get("capability_types") or []
+                    if capability_type not in pcaps:
+                        continue
+                    pnpu = int(pi.get("npu_index") if isinstance(pi.get("npu_index"), int) else -1)
+                    prep = int(pi.get("replica") or 0)
+                    rkey = (pnid, pmid, pnpu, prep)
+                    if rkey in seen_remote:
+                        continue
+                    seen_remote.add(rkey)
+                    try:
+                        rsess = self._get_or_create_remote_http_session(
+                            node_id=pnid,
+                            model_id=pmid,
+                            npu_index=pnpu,
+                            replica=prep,
+                            device_name=pname,
+                            peer_ip=pip,
+                            spec_factory=str(pi.get("spec_factory") or ""),
+                            infer_timeout_s=float(pi.get("infer_timeout_s") or 0.0),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        LOG.debug("create RemoteHTTPSession(%s@%s/%s) failed: %s",
+                                  pname, pip, pmid, e)
+                        continue
+                    npu_indices = tuple(pi.get("npu_indices") or ())
+                    out.append(SessionHandle(
+                        model_id=pmid,
+                        npu_index=pnpu,
+                        npu_indices=npu_indices,
+                        source="cluster_peer",
+                        pid=int(pi.get("pid") or 0),
+                        is_remote=True,
+                        session=rsess,
+                        replica=prep,
+                        node_id=pnid,
+                        device_name=pname,
+                        peer_ip=pip,
+                        target_id=make_peer_target_id(pnid, pmid, pnpu, prep),
+                    ))
+            out.sort(key=lambda h: (
+                local_first.get(h.source, 9),
+                (h.device_name or "").lower(),
+                h.model_id,
+                h.npu_index,
+                h.replica,
             ))
         return out
 
     def get_session(self, capability_type: str,
                     npu_index: Optional[int] = None,
                     replica: Optional[int] = None,
-                    include_remote: bool = True) -> Any:
-        """Return the ``LLMRPCSession`` of one running instance exposing
+                    include_remote: bool = True,
+                    *,
+                    target: Optional[str] = None) -> Any:
+        """Return an ``LLMSession`` (local ``LLMRPCSession`` or remote
+        ``RemoteHTTPSession``) for one running instance exposing
         ``capability_type``. Raises RuntimeError if none.
-
-        本机优先：默认只在 spawned / adopted_local 里挑（视频类消费方
-        （VR / wechat_video_manager）走 ``/dev/shm`` path-list 传帧，
-        跨机 Worker 读不到本机 tmpfs，命中远端会逐片 imread 失败；本机
-        NPU 延迟也远低于 LAN RPC）。无本机实例时才退回 LAN peer。
-
-        ``npu_index`` 用于指名某张卡 —— 同一个模型跑在两张卡上时，不传
-        就是"取第一个"（本机优先 + 卡号升序，确定但不是你选的）；需要
-        让用户选卡请改用 :meth:`list_sessions`。
-
-        ⚠️⚠️ **``replica``**（2026-12-01 加）—— 指名**同一张卡上的第几份**
-        （0 起）。⇒ 同一个模型在**同一张卡**上跑多份时（每份一个独立
-        worker ⇒ 能真正并行），两个消费者可以**各占一份**⇒ 并发提速。
-        ⇒ 传了 ``replica`` 就**只**认那一份；``npu_index`` 与
-        ``replica`` 可以一起传（= 精确指名某一个 worker）。
-
-        ⚠️⚠️ **``include_remote``**（2026-12-01 加）—— **只许本机**。
-        ⇒ 默认 ``True``（本机优先、无本机才退回 peer）＝ 旧行为；
-        ⇒ 传 ``False`` ⇒ **绝不**返回对端板子的实例 ⇒ 本机没有就抛
-        「功能未启用」⇒ 调用方**不会**在毫不知情的情况下把活甩给对端。
-        ⇒ **TTS 走这条**（见 ``cards/tts/service.py::_resolve_session``）：
-        语音必须本机出（PCM 走网络 ⇒ 又慢又不稳，而且**要用远端设备的服务**）。
-        ⇒ **视频推理也走这条**（见 ``detector_base.py`` 的 frame infer）：
-        帧是用户的画面，**不该**发给别的板子。
-        ⚠️ 抛错时**会说清「远端其实有，但按规则不用」**（见
-        :meth:`_disabled_reason`）⇒ 用户一眼知道是「本机没装」而不是
-        「服务坏了」。
         """
+        if target and isinstance(target, str) and target.strip():
+            return self.get_session_for_model(
+                capability_type,
+                target.strip(),
+                npu_index=npu_index,
+                replica=replica,
+                include_remote=include_remote,
+            )
         handles = self.list_sessions(capability_type,
                                      include_remote=include_remote)
         if npu_index is not None:
@@ -5528,52 +5874,79 @@ class ComputeRegistry:
                                        include_remote=include_remote))
         chosen = handles[0]
         LOG.info(
-            "get_session(%s): %s instance %s %s (npu=%s replica=%s pid=%s)",
+            "get_session(%s): %s instance %s %s (node=%s npu=%s replica=%s pid=%s)",
             capability_type,
             "REMOTE" if chosen.is_remote else "LOCAL",
-            chosen.model_id, chosen.source, chosen.npu_index,
-            chosen.replica, chosen.pid)
+            chosen.model_id, chosen.source, chosen.device_name or chosen.node_id or "local",
+            chosen.npu_index, chosen.replica, chosen.pid)
         return chosen.session
 
     def get_session_for_model(self, capability_type: str, model_id: str,
                                npu_index: Optional[int] = None,
-                               include_remote: bool = True) -> Any:
-        """Return the ``LLMRPCSession`` for one running instance matching
-        ``capability_type`` **and** ``model_id`` (optionally pinned to a
-        card).
-
-        Used by the consumer pages (音视频描述 / 视频目标检测 / 音频理解)
-        after the user picks one entry from the instance dropdown.
-
-        ``npu_index`` names the card when the same model is loaded on
-        several of them; without it the first 本机 instance wins
-        (本机优先, then ascending 卡号). When you need to present the
-        choices rather than pick one, enumerate with :meth:`list_sessions`.
-
-        ⚠️⚠️ **``include_remote``**（2026-12-01 加，与 ``get_session``
-        同一把开关）—— 传 ``False`` ⇒ **只认本机实例** ⇒ 本机没有就抛
-        「功能未启用」⇒ **绝不**把活甩给对端板子。
-        ⇒ 视频推理链走这条（见 ``detector_base.py`` 的 frame infer）——
-        帧是用户的画面，**不该**发给别的板子。
-
-        Raises ``RuntimeError`` if no running instance matches.
+                               include_remote: bool = True,
+                               *,
+                               node_id: Optional[str] = None,
+                               replica: Optional[int] = None) -> Any:
+        """Return an ``LLMSession`` matching ``capability_type`` **and**
+        ``model_id`` (which may also be an explicit ``target_id`` such as
+        ``peer::<node_id>::<model_id>::<npu>::<replica>`` or
+        ``local::<model_id>::<npu>::<replica>``).
         """
-        handles = self.list_sessions(capability_type,
-                                         include_remote=include_remote,
-                                         model_id=model_id)
-        if npu_index is not None:
-            handles = [h for h in handles if h.npu_index == npu_index]
+        from app.core.compute.remote_session import parse_target_id
+
+        spec = parse_target_id(model_id)
+        eff_model_id = spec.model_id if spec is not None else (model_id or "").strip()
+        eff_npu = npu_index
+        eff_replica = replica
+        eff_node_id = (node_id or "").strip() or None
+        eff_include_remote = include_remote
+
+        if spec is not None:
+            if spec.npu_index is not None:
+                eff_npu = spec.npu_index
+            if spec.replica is not None:
+                eff_replica = spec.replica
+            if spec.is_remote is True:
+                # User explicitly selected a remote LAN board target.
+                eff_include_remote = True
+                eff_node_id = spec.node_id
+            elif spec.is_remote is False:
+                # User explicitly selected a local board target.
+                eff_include_remote = False
+                eff_node_id = None
+
+        own_node_id, _, _ = self._local_node_meta()
+        if eff_node_id and own_node_id and eff_node_id == own_node_id:
+            eff_include_remote = False
+            eff_node_id = None
+        elif eff_node_id:
+            eff_include_remote = True
+
+        handles = self.list_sessions(
+            capability_type,
+            include_remote=eff_include_remote,
+            model_id=eff_model_id,
+            node_id=eff_node_id,
+        )
+        if eff_node_id:
+            handles = [h for h in handles if h.is_remote and h.node_id == eff_node_id]
+        if eff_npu is not None:
+            exact_npu = [h for h in handles if h.npu_index == eff_npu]
+            if exact_npu or eff_npu >= 0:
+                handles = exact_npu
+        if eff_replica is not None:
+            handles = [h for h in handles if h.replica == eff_replica]
         if not handles:
             raise RuntimeError(
                 self._disabled_reason(capability_type,
-                                       include_remote=include_remote,
+                                       include_remote=eff_include_remote,
                                        model_id=model_id))
         chosen = handles[0]
         LOG.info(
-            "get_session_for_model(%s, %s, npu=%s): %s instance %s (pid=%s)",
-            capability_type, model_id, npu_index,
+            "get_session_for_model(%s, %s, npu=%s, node=%s): %s instance %s (node=%s pid=%s)",
+            capability_type, eff_model_id, eff_npu, eff_node_id,
             "REMOTE" if chosen.is_remote else "LOCAL",
-            chosen.source, chosen.pid)
+            chosen.source, chosen.device_name or chosen.node_id or "local", chosen.pid)
         return chosen.session
 
     def _disabled_reason(self, capability_type: str, *,
@@ -5674,6 +6047,14 @@ class ComputeRegistry:
         def _source_rank(src: str) -> int:
             return 0 if src in ("spawned", "adopted_local") else 1
 
+        from app.core.compute.remote_session import (
+            make_local_target_id,
+            make_peer_target_id,
+        )
+
+        from app.core.compute.usage import get_usage_manager
+        _usage_cov = get_usage_manager()
+        own_node_id, own_dev_name, own_ip = self._local_node_meta()
         out: list[dict] = []
         with self._lock:
             for inst in self._instances.values():
@@ -5682,19 +6063,97 @@ class ComputeRegistry:
                     continue
                 if not wanted.issubset(set(inst.capability_types)):
                     continue
+                is_rem = (inst._source == "adopted")
                 pid_val = (inst._peer_pid if isinstance(inst._peer_pid, int)
                            else getattr(inst.proc, "pid", None))
+                rep = int(inst.replica or 0)
+                ust = (
+                    _usage_cov.instance_stats(inst.model_id, inst.npu_index, rep)
+                    if not is_rem
+                    else {"busy_pct": 0, "in_flight": 0, "queue_depth": 0, "consumers": []}
+                )
                 out.append({
+                    "target_id":       make_local_target_id(inst.model_id, inst.npu_index, rep) if not is_rem else "",
                     "model_id":        inst.model_id,
                     "label":           inst.instance_name,
                     "source":          inst._source or "spawned",
+                    "is_remote":       is_rem,
+                    "node_id":         own_node_id if not is_rem else "",
+                    "device_name":     own_dev_name if not is_rem else (inst._peer_name or ""),
+                    "peer_ip":         own_ip if not is_rem else "",
                     "npu_index":       inst.npu_index,
+                    "replica":         rep,
                     "pid":             pid_val or 0,
                     "memory_estimate_mb": inst.memory_estimate_mb,
                     "capability_types": list(inst.capability_types),
+                    "available_image_sizes": list(inst.available_image_sizes or []),
+                    "busy_pct":        int(ust["busy_pct"]),
+                    "in_flight":       int(ust["in_flight"]),
+                    "queue_depth":     int(ust["queue_depth"]),
+                    "consumers":       list(ust["consumers"]),
                     "_rank":           _source_rank(inst._source or ""),
                 })
-        out.sort(key=lambda x: (x["_rank"], x["model_id"]))
+
+        # Also include running instances on discovered LAN peers (wdn-cluster)
+        # so every app card's model picker lists both local and LAN models.
+        try:
+            from app.core.compute.cluster import peek_cluster_manager
+            cm = peek_cluster_manager()
+            peers = cm.list_peer_snapshots() if cm is not None else []
+        except Exception:  # noqa: BLE001
+            peers = []
+        seen_remote: set[tuple] = set()
+        for peer in peers:
+            pnid = str(peer.get("node_id") or "").strip()
+            if not pnid:
+                continue
+            pname = str(peer.get("device_name") or peer.get("hostname") or peer.get("ip") or pnid)
+            pip = str(peer.get("ip") or "")
+            raw_insts = peer.get("instances") or peer.get("services") or []
+            for pi in raw_insts:
+                if not isinstance(pi, dict) or pi.get("status") != "running":
+                    continue
+                pmid = str(pi.get("model_id") or "").strip()
+                if not pmid:
+                    continue
+                pcaps = set(pi.get("capability_types") or [])
+                if not wanted.issubset(pcaps):
+                    continue
+                pnpu = int(pi.get("npu_index") if isinstance(pi.get("npu_index"), int) else -1)
+                prep = int(pi.get("replica") or 0)
+                rkey = (pnid, pmid, pnpu, prep)
+                if rkey in seen_remote:
+                    continue
+                seen_remote.add(rkey)
+                out.append({
+                    "target_id":       make_peer_target_id(pnid, pmid, pnpu, prep),
+                    "model_id":        pmid,
+                    "label":           str(pi.get("label") or pi.get("instance_name") or pmid),
+                    "source":          "cluster_peer",
+                    "is_remote":       True,
+                    "node_id":         pnid,
+                    "device_name":     pname,
+                    "peer_ip":         pip,
+                    "npu_index":       pnpu,
+                    "replica":         prep,
+                    "pid":             int(pi.get("pid") or 0),
+                    "memory_estimate_mb": int(pi.get("memory_estimate_mb") or 0),
+                    "capability_types": list(pi.get("capability_types") or []),
+                    "available_image_sizes": list(pi.get("available_image_sizes") or []),
+                    "busy_pct":        int(pi.get("busy_pct") or 0),
+                    "in_flight":       int(pi.get("in_flight") or 0),
+                    "queue_depth":     int(pi.get("queue_depth") or 0),
+                    "consumers":       list(pi.get("consumers") or []),
+                    "_rank":           1,
+                })
+
+        out.sort(key=lambda x: (
+            x["_rank"],
+            (x.get("device_name") or "").lower(),
+            x["model_id"],
+            int(x.get("npu_index") if isinstance(x.get("npu_index"), int) else 999),
+            int(x.get("replica") or 0),
+        ))
         for e in out:
             e.pop("_rank", None)
         return out

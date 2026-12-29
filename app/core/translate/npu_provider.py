@@ -1245,50 +1245,38 @@ class NpuTranslateProvider(TranslationProvider):
         return False
 
     def _sessions(self) -> List[Any]:
-        """本板**所有**正在跑的翻译 session（每个实例一个）。
-
-        一台板子上可以同时跑多份翻译模型（2 卡 × 每卡 2 份 = 4 份）——
-        每一份都是独立的 worker 进程、独立的 rknn3 context、独立的
-        per-PID DDS service，所以每个都能**同时**跑一个推理。
-        ⇒ 并发的单位是实例，不是线程（见 :meth:`translate` 的实测表）。
-
-        只取**本机**实例（``include_remote=False``）：远端 peer 的翻译结果
-        照样能用，但那是别人的板子，不该混进「本板 NPU」的账里。
-        """
         try:
             from app.core.compute.registry import get_registry
             reg = get_registry()
         except Exception:  # noqa: BLE001
             return []
         try:
+            if self.model_id and (self.model_id.startswith("peer::") or self.model_id.startswith("local::")):
+                return [reg.get_session_for_model(self.capability, self.model_id, include_remote=True)]
             handles = reg.list_sessions(self.capability,
-                                         include_remote=False,
-                                         model_id=self.model_id)
+                                         include_remote=True,
+                                         model_id=self.model_id or None)
         except Exception:  # noqa: BLE001
             return []
         return [h.session for h in handles]
 
     def _session(self) -> Any:
-        """拿到正在跑的翻译 session。
-
-        拿不到 = 模型没启用 / 还没起来 —— 抛 ``TranslationError``，让链继续
-        试外网那几家（而不是让整个界面翻译挂掉）。
-        """
         try:
             from app.core.compute.registry import get_registry
             reg = get_registry()
         except Exception as exc:  # noqa: BLE001
             raise TranslationError(f"拿不到算力注册表: {exc}") from exc
+        if self.model_id:
+            try:
+                return reg.get_session_for_model(self.capability, self.model_id,
+                                                  include_remote=True)
+            except RuntimeError:
+                if self.model_id.startswith("peer::") or self.model_id.startswith("local::"):
+                    raise TranslationError(
+                        f"指定的翻译模型不可用（{self.model_id}）"
+                    )
         try:
-            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
-            # ⇒ 译文是**用户的内容** ⇒ 不发给对端板子。
-            return reg.get_session_for_model(self.capability, self.model_id,
-                                              include_remote=False)
-        except RuntimeError:
-            pass
-        # 指定的模型没跑 —— 只要**有** provider 提供这个能力就用它
-        try:
-            return reg.get_session(self.capability, include_remote=False)
+            return reg.get_session(self.capability, include_remote=True)
         except RuntimeError as exc:
             raise TranslationError(
                 f"NPU 翻译未启用（{self.capability} 没有正在运行的实例）"

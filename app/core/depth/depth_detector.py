@@ -192,6 +192,9 @@ class _Slot:
     pending: threading.Event = field(default_factory=threading.Event)
     model_id: str = ""
     npu_index: Optional[int] = None
+    node_id: str = ""
+    device_name: str = ""
+    is_remote: bool = False
     #: 模型的**真实输入尺寸** (h, w)，从 worker 回的负载里学。
     #: 学到之前送整帧（640×523），学到之后按这个尺寸在宿主侧缩好再送。
     input_size: Optional[Tuple[int, int]] = None
@@ -295,11 +298,7 @@ class DepthDetector:
         session_ready = False
         session_error = ""
         try:
-            # ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
-            # —— 与 frame infer / start 同一把开关 ⇒ 深度页不再因为
-            # 「对端有 DepthAnythingV3」就显示就绪。
-            # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」。
-            sess = registry.get_session(capability, include_remote=False)
+            sess = registry.get_session(capability, include_remote=True)
             session_ready = sess is not None
         except RuntimeError as e:
             session_error = str(e)
@@ -432,28 +431,44 @@ class DepthDetector:
         capability = SoftwareCapability.VISION_DEPTH
         registry = get_registry()
 
-        sessions: List[Tuple[Any, str, Optional[int]]] = []
-        # ⚠️⚠️ **只许本机**（2026-12-01）—— 深度估计吃的是**视频帧**
-        # ⇒ 解析到对端就等于把用户的画面送到别的板子上算。
-        # ⇒ 三个分支（勾选实例 / 指定 model_id / 自动挑）**全部**只认本机
-        # ⇒ 本机没有就**早失败**（别等跑起来才发现）。
+        sessions: List[Tuple[Any, str, Optional[int], str, str, bool]] = []
         if models:
             for m in models:
                 mid = m.get("model_id")
                 npu = m.get("npu_index")
+                nid = (m.get("node_id") or "").strip() if isinstance(m.get("node_id"), str) else ""
+                rep = m.get("replica") if isinstance(m.get("replica"), int) and not isinstance(m.get("replica"), bool) else None
+                tid = (m.get("target_id") or "").strip() if isinstance(m.get("target_id"), str) else ""
                 if not isinstance(mid, str) or not mid.strip():
                     raise ValueError(f"model_id 必须是非空字符串: {m!r}")
-                sess = registry.get_session_for_model(capability, mid.strip(),
-                                                      npu,
-                                                      include_remote=False)
-                sessions.append((sess, mid.strip(), npu))
+                sess = registry.get_session_for_model(
+                    capability, tid or mid.strip(), npu,
+                    include_remote=True, node_id=nid or None, replica=rep)
+                sessions.append((
+                    sess, mid.strip(), npu,
+                    getattr(sess, "node_id", "") if getattr(sess, "is_remote", False) else "",
+                    getattr(sess, "device_name", "") if getattr(sess, "is_remote", False) else "",
+                    bool(getattr(sess, "is_remote", False)),
+                ))
         elif model_id:
-            sess = registry.get_session_for_model(capability, model_id.strip(),
-                                                  include_remote=False)
-            sessions.append((sess, model_id.strip(), None))
+            sess = registry.get_session_for_model(
+                capability, model_id.strip(), include_remote=True)
+            sessions.append((
+                sess, getattr(sess, "model_id", "") or model_id.strip(),
+                getattr(sess, "npu_index", None),
+                getattr(sess, "node_id", "") if getattr(sess, "is_remote", False) else "",
+                getattr(sess, "device_name", "") if getattr(sess, "is_remote", False) else "",
+                bool(getattr(sess, "is_remote", False)),
+            ))
         else:
-            sess = registry.get_session(capability, include_remote=False)
-            sessions.append((sess, "", None))
+            sess = registry.get_session(capability, include_remote=True)
+            sessions.append((
+                sess, getattr(sess, "model_id", "") or "",
+                getattr(sess, "npu_index", None),
+                getattr(sess, "node_id", "") if getattr(sess, "is_remote", False) else "",
+                getattr(sess, "device_name", "") if getattr(sess, "is_remote", False) else "",
+                bool(getattr(sess, "is_remote", False)),
+            ))
 
         self.stop()
         self._init_error = ""
@@ -462,9 +477,12 @@ class DepthDetector:
         with self._lock:
             self._gen += 1
             gen = self._gen
-            self._sessions = [s for s, _, _ in sessions]
-            self._slots = [_Slot(model_id=mid, npu_index=npu)
-                           for _, mid, npu in sessions]
+            self._sessions = [s[0] for s in sessions]
+            self._slots = [
+                _Slot(model_id=mid, npu_index=npu, node_id=nid,
+                      device_name=dev, is_remote=is_rem)
+                for _, mid, npu, nid, dev, is_rem in sessions
+            ]
             self._every_n = 1
             self._enabled = True
             threads: List[threading.Thread] = []
@@ -700,6 +718,9 @@ class DepthDetector:
             "frame_pos": int(frame_pos),
             "model_id": slot.model_id,
             "npu_index": slot.npu_index,
+            "node_id": slot.node_id,
+            "device_name": slot.device_name,
+            "is_remote": slot.is_remote,
             "judge_score": judge_score,
             "depth_b64": base64.b64encode(jpeg).decode("ascii"),
             "width": out_w,

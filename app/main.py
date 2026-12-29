@@ -137,6 +137,32 @@ def _cache_control(scope) -> str:
     return "no-cache"
 
 
+class _CallerAppMiddleware:
+    """Record calling app card id in ContextVar for per-instance usage attribution."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket"):
+            path = str(scope.get("path") or "")
+            if path.startswith("/api/"):
+                from app.core.compute.usage import (
+                    app_id_from_api_path,
+                    reset_http_caller_app,
+                    set_http_caller_app,
+                )
+                aid, title = app_id_from_api_path(path)
+                if aid:
+                    tok = set_http_caller_app(aid, title)
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        reset_http_caller_app(tok)
+                    return
+        await self.app(scope, receive, send)
+
+
 # --------------------------------------------------------------------------- #
 # FastAPI factory                                                             #
 # --------------------------------------------------------------------------- #
@@ -205,6 +231,7 @@ def create_app() -> FastAPI:
     #    后端生成的绝对 URL（307 的 Location 等）才是对的。
     #    详见 app/core/forwarded.py 的说明。
     app.add_middleware(XForwardedProtoMiddleware)
+    app.add_middleware(_CallerAppMiddleware)
 
     # 0b. gzip 压缩 —— 首屏字节数的主要杠杆。
     #

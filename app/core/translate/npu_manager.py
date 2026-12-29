@@ -89,6 +89,15 @@ class NpuTranslateInstances:
         reg = self._peek_registry()
         instances = self._local_instances(reg)
         running = [i for i in instances if i.get("status") == "running"]
+        remote_running = []
+        if reg is not None:
+            try:
+                remote_running = [
+                    h for h in reg.list_sessions(self.CAPABILITY, include_remote=True)
+                    if getattr(h, "is_remote", False)
+                ]
+            except Exception:  # noqa: BLE001
+                remote_running = []
         cards = []
         if reg is not None:
             try:
@@ -98,13 +107,18 @@ class NpuTranslateInstances:
         per_card, total, _remote = self._usage(reg)
         free_cards = [c for c in cards
                       if per_card.get(c, 0) + self.MEMORY_MB <= CARD_MEMORY_MB]
+        any_running = bool(running) or bool(remote_running)
         return {
             "model_id": self.MODEL_ID,
             "capability": self.CAPABILITY,
             "installed": self._installed(),
             "registry_up": reg is not None,
-            "running": bool(running),
-            "count": len(running),
+            "running": any_running,
+            "local_running": bool(running),
+            "remote_running": bool(remote_running),
+            "count": len(running) + len(remote_running),
+            "local_count": len(running),
+            "remote_count": len(remote_running),
             "expected": 1,
             "instances": [
                 {"npu_index": i.get("npu_index"),
@@ -209,7 +223,7 @@ class NpuTranslateInstances:
             return []
         try:
             handles = reg.list_sessions(self.CAPABILITY,
-                                        include_remote=False,
+                                        include_remote=True,
                                         model_id=self.MODEL_ID)
         except Exception:  # noqa: BLE001
             return []
@@ -260,41 +274,28 @@ class NpuTranslateInstances:
             raise UnsupportedLanguageError("认不出目标语言: %r" % (target,))
         return src, tgt
 
-    def translate_sentence(self, text: str, source: str, target: str
-                           ) -> tuple:
-        """翻一句 —— 流式同传的**唯一**入口。
-
-        流程：归一语种 → 轮转选 session → **单次措辞**推理。
-
-        返回 ``(译文, 性能表)``。
-
-        抛：
-
-        * :class:`RuntimeError` —— 模型没启用（没有可用 session）；
-        * ``UnsupportedLanguageError`` —— 源/目标语言认不出来；
-        * ``NpuQualityError`` —— 这句翻不出来（**不重试**）；
-        * ``TranslationError`` —— 推理级故障（worker 挂了/超时）。
-        """
+    def translate_sentence(self, text: str, source: str, target: str,
+                           *, model_id: Optional[str] = None) -> tuple:
+        """翻一句 —— 流式同传的**唯一**入口。"""
         src, tgt = self.resolve_languages(source, target)
-        session = self.pick_session()
+        if model_id and str(model_id).strip():
+            session = self._registry().get_session_for_model(
+                self.CAPABILITY, str(model_id).strip(), include_remote=True)
+        else:
+            session = self.pick_session()
         return self._provider().translate_one_fast(text, src, tgt,
                                                    session=session)
 
     def translate_sentence_slow(self, text: str, source: str, target: str,
-                                *, force: bool = False) -> tuple:
-        """**慢档**翻一句 —— **离线**路径用（配音导出）。
-
-        与 :meth:`translate_sentence`（快档，最多 2 条措辞）的差别：
-
-        * 措辞更多（**5 条**）⇒ 快档没中的句子还有机会
-          （实测：模型复读原文时，换措辞往往就中了）；
-        * ``force=True`` ⇒ **跳过负缓存**（300 s）—— 负缓存是给流式场景
-          用的；离线只跑一遍 ⇒ 宁可多试一次。
-
-        ⚠️ **别在流式场景用这个** —— 每句多试 3 次推理 ⇒ 字幕滞后变大。
-        """
+                                *, force: bool = False,
+                                model_id: Optional[str] = None) -> tuple:
+        """**慢档**翻一句 —— **离线**路径用（配音导出）。"""
         src, tgt = self.resolve_languages(source, target)
-        session = self.pick_session()
+        if model_id and str(model_id).strip():
+            session = self._registry().get_session_for_model(
+                self.CAPABILITY, str(model_id).strip(), include_remote=True)
+        else:
+            session = self.pick_session()
         return self._provider().translate_one_slow(text, src, tgt,
                                                     session=session,
                                                     force=force)

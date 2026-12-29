@@ -597,6 +597,9 @@ class DetectorEvent:
     # 跑在多张卡上，光看 model_id 分不出来，得带卡号。
     model_id: str = ""
     npu_index: Optional[int] = None
+    node_id: str = ""
+    device_name: str = ""
+    is_remote: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -619,10 +622,13 @@ class DetectorEvent:
             "frame_b64":        self.frame_b64,
             "frame_w":          self.frame_w,
             "frame_h":          self.frame_h,
-"judge_score":      self.judge_score,
+            "judge_score":      self.judge_score,
             "channel":          self.channel,
             "model_id":         self.model_id,
             "npu_index":        self.npu_index,
+            "node_id":          self.node_id,
+            "device_name":      self.device_name,
+            "is_remote":        self.is_remote,
         }
 
 
@@ -1087,13 +1093,21 @@ class _InferSlot:
     持有，否则多卡下事件会被拆成 K 份、前端还得合并排序。
     """
 
-    __slots__ = ("model_id", "npu_index", "q", "pending", "thread",
+    __slots__ = ("model_id", "npu_index", "node_id", "replica", "target_id",
+                 "device_name", "is_remote", "q", "pending", "thread",
                  "_retired")
 
     def __init__(self, model_id: str = "", npu_index: Optional[int] = None,
-                 maxsize: int = 1):
+                 maxsize: int = 1, *, node_id: Optional[str] = None,
+                 replica: Optional[int] = None, target_id: str = "",
+                 device_name: str = "", is_remote: bool = False):
         self.model_id = model_id or ""
         self.npu_index = npu_index
+        self.node_id = (node_id or "").strip()
+        self.replica = replica
+        self.target_id = target_id or ""
+        self.device_name = device_name or ""
+        self.is_remote = bool(is_remote)
         self.q: "queue.Queue" = queue.Queue(maxsize=maxsize)
         # 本 slot 有帧在排队或正在推理。每 slot 一份：K>1 时必然有 slot 在忙，
         # 用 detector 级的那一个会把全部 slot 一起判成忙。
@@ -1105,15 +1119,24 @@ class _InferSlot:
 
     @property
     def pin(self) -> Optional[tuple]:
-        """``(model_id, npu_index)``；未指定卡时返回 None（走自动挑）。"""
-        return (self.model_id, self.npu_index) if self.model_id else None
+        """``(model_id, npu_index, node_id, replica, target_id)``；未指定时返回 None。"""
+        if self.target_id or self.model_id:
+            return (
+                self.target_id or self.model_id,
+                self.npu_index,
+                self.node_id or None,
+                self.replica,
+            )
+        return None
 
     def label(self) -> str:
-        if not self.model_id:
+        if not self.model_id and not self.target_id:
             return "auto"
+        prefix = f"{self.device_name}/" if self.device_name else (f"{self.node_id}/" if self.node_id else "")
+        mid = self.model_id or self.target_id
         if self.npu_index is None:
-            return self.model_id
-        return "%s@%d" % (self.model_id, self.npu_index)
+            return f"{prefix}{mid}"
+        return f"{prefix}{mid}@{self.npu_index}"
 
     def __repr__(self) -> str:
         return "<_InferSlot %s>" % self.label()
@@ -1269,8 +1292,17 @@ class WdnaiDetector:
 
     def slot_pins(self) -> list[dict]:
         """slot 清单（给前端 / 诊断看，不含 session 对象）。"""
-        return [{"model_id": s.model_id, "npu_index": s.npu_index}
-                for s in self._slots]
+        return [
+            {
+                "model_id": s.model_id,
+                "npu_index": s.npu_index,
+                "node_id": s.node_id,
+                "device_name": s.device_name,
+                "is_remote": s.is_remote,
+                "target_id": s.target_id,
+            }
+            for s in self._slots
+        ]
     # ------------------------------------------------------------------ #
     @property
     def available(self) -> bool:
@@ -1330,13 +1362,7 @@ class WdnaiDetector:
         registry = get_registry()
         capability = self._required_capability()
         try:
-            # ⚠️⚠️ **只许本机**（2026-12-01）—— 与 frame infer 路径**同一把
-            # 开关** ⇒ 探测到的就是「真能干活的那个」。
-            #
-            # ⇒ 否则会出现最难懂的那种状态：页面显示「就绪」，
-            #   用户一点开始，每一帧都失败（因为推理只认本机）。
-            # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」。
-            sess = registry.get_session(capability, include_remote=False)
+            sess = registry.get_session(capability, include_remote=True)
             session_ready = sess is not None
             session_error = ""
         except RuntimeError as e:
@@ -1375,18 +1401,9 @@ class WdnaiDetector:
         available_sizes: List[int] = []
         if capability == SoftwareCapability.VISION_CHAT and sess is not None:
             try:
-                for inst in registry.list_with_source():
-                    caps = inst.get("capability_types") or []
-                    if SoftwareCapability.VISION_CHAT not in caps:
-                        continue
-                    # ⚠️⚠️ **只认本机**（2026-12-01）—— 推理路径只认本机
-                    # ⇒ 尺寸下拉框也得只列**本机**实例的尺寸 ⇒ 否则用户会
-                    # 选到一个「只有对端有」的尺寸，本机根本跑不了。
-                    # （判据见 ``registry._is_local_instance``。）
-                    if inst.get("_source") not in ("spawned", "adopted_local"):
-                        continue
+                for inst in registry.list_running_by_capability(SoftwareCapability.VISION_CHAT):
                     raw = inst.get("available_image_sizes") or []
-                    if isinstance(raw, list):
+                    if isinstance(raw, list) and raw:
                         cleaned = []
                         for s in raw:
                             if isinstance(s, bool):
@@ -1395,8 +1412,9 @@ class WdnaiDetector:
                                 cleaned.append(int(s))
                             except (TypeError, ValueError):
                                 continue
-                        available_sizes = sorted(set(cleaned))
-                    break
+                        if cleaned:
+                            available_sizes = sorted(set(cleaned))
+                            break
             except Exception:  # noqa: BLE001
                 pass
         with self._lock:
@@ -1458,27 +1476,19 @@ class WdnaiDetector:
         # 抛 RuntimeError 让 HTTP 层 503 透传。
         from app.core.compute.registry import get_registry
         registry = get_registry()
+        req_cap_early = self._required_capability()
         if model_id is not None:
             if not isinstance(model_id, str) or not model_id.strip():
                 raise ValueError(f"model_id 必须是字符串或 None: {model_id!r}")
             try:
-                # ⚠️⚠️ **只许本机**（2026-12-01）—— 用户在下拉框里选的
-                # 若是**对端**的实例，点「开始」就失败（别跑到一半才发现）。
-                registry.get_session_for_model(SoftwareCapability.VISION_CHAT,
-                                               model_id,
-                                               include_remote=False)
+                registry.get_session_for_model(req_cap_early,
+                                               model_id.strip(),
+                                               include_remote=True)
             except RuntimeError:
                 raise
-            # 记录选中的 model_id，``_infer_sync`` 取 proxy 时再次校验
-            # (防止用户在 running 列表变化时仍用旧选择 → 服务层兜底)。
             chosen_model_id = model_id.strip()
         else:
             chosen_model_id = ""
-        # image_size 校验：必须是 qwen3-vl-4b 实例实际加载的某个
-        # vision 变体尺寸。``None`` 表示"按图自动选"（legacy 行
-        # 为）。Backend 的 ``_pick_variant(image_size=...)`` 在不匹
-        # 配时也会兜底取 nearest 并 warn —— 但前端下拉框只暴露合
-        # 法值，所以这里严格匹配更友好。
         if image_size is not None:
             if not isinstance(image_size, int) or isinstance(image_size, bool):
                 raise ValueError(
@@ -1488,28 +1498,26 @@ class WdnaiDetector:
                 raise ValueError(
                     f"image_size 必须 > 0: {image_size}"
                 )
-            from app.core.compute.registry import get_registry
-            registry = get_registry()
             available_sizes: List[int] = []
             try:
-                for inst in registry.list_with_source():
-                    caps = inst.get("capability_types") or []
-                    if SoftwareCapability.VISION_CHAT not in caps:
-                        continue
-                    # 用户选过 model_id 时,只对那个实例校验;
-                    # 否则取任意 swcap_vision_chat running 实例
-                    # (auto-pick 与 get_session 一致)。
-                    if (chosen_model_id
-                            and inst.get("model_id") != chosen_model_id):
-                        continue
+                from app.core.compute.remote_session import parse_target_id
+                _spec = parse_target_id(chosen_model_id)
+                for inst in registry.list_running_by_capability(SoftwareCapability.VISION_CHAT):
+                    if _spec is not None:
+                        if _spec.is_remote is True and inst.get("node_id") != _spec.node_id:
+                            continue
+                        if _spec.is_remote is False and inst.get("is_remote"):
+                            continue
+                        if _spec.model_id and inst.get("model_id") != _spec.model_id:
+                            continue
                     raw = inst.get("available_image_sizes") or []
-                    if isinstance(raw, list):
+                    if isinstance(raw, list) and raw:
                         for s in raw:
                             try:
                                 available_sizes.append(int(s))
                             except (TypeError, ValueError):
                                 continue
-                    break
+                        break
             except Exception:  # noqa: BLE001
                 pass
             if available_sizes and image_size not in available_sizes:
@@ -1568,11 +1576,8 @@ class WdnaiDetector:
         # "功能未启用: ..."。
         from app.core.compute.registry import get_registry
         try:
-            # ⚠️⚠️ **只许本机**（2026-12-01）—— 与 frame infer / snapshot
-            # **同一把开关** ⇒ 点「开始」时就失败，别等到每帧都失败。
-            # ⇒ 报错文案会说清「本机没有该模型；远端有，但按规则不用」。
             get_registry().get_session(self._required_capability(),
-                                       include_remote=False)
+                                       include_remote=True)
         except RuntimeError as e:
             raise RuntimeError(str(e))
         # 工具依赖的 capability 校验（双层防护第二层）
@@ -1581,11 +1586,11 @@ class WdnaiDetector:
             if spec.requires_capability:
                 try:
                     get_registry().get_session(spec.requires_capability,
-                                               include_remote=False)
+                                               include_remote=True)
                 except RuntimeError as e:
                     raise RuntimeError(str(e)) from e
         # 解析要跑的实例清单 → 逐个校验 running + 暴露 capability。缺省/空 =
-        # 退回单实例(model_id 或自动挑)，即今天的形态。
+        # 退回单实例(model_id 或自动挑)，支持本机与局域网远端板子实例。
         pins: List[dict] = []
         if models:
             if not isinstance(models, list):
@@ -1603,23 +1608,63 @@ class WdnaiDetector:
                                         or not isinstance(npu, int)):
                     raise ValueError(
                         f"models[].npu_index 必须是整数或 null: {m!r}")
-                key = (mid.strip(), npu)
+                nid = (m.get("node_id") or "").strip() if isinstance(m.get("node_id"), str) else ""
+                rep = m.get("replica") if isinstance(m.get("replica"), int) and not isinstance(m.get("replica"), bool) else None
+                tid = (m.get("target_id") or "").strip() if isinstance(m.get("target_id"), str) else ""
+                key = (nid, tid, mid.strip(), npu, rep or 0)
                 if key in seen_pins:
-                    # 同一实例勾两次 = 两条线程挤同一个 worker 进程，
-                    # 底层句柄不可重入。
                     raise ValueError(
-                        f"models 含重复实例 model_id={mid!r} npu_index={npu!r}")
+                        f"models 含重复实例 model_id={mid!r} npu_index={npu!r} node_id={nid!r}")
                 seen_pins.add(key)
-                # 提前探一次：start 早失败好过跑起来之后每帧才发现「功能未启用」。
-                # ⚠️⚠️ **只许本机**（2026-12-01）—— 钉死的实例若是**对端**的，
-                # 同样在 start 就失败（帧不外发）。
-                registry.get_session_for_model(
-                    self._required_capability(), mid.strip(), npu,
-                    include_remote=False)
-                pins.append({"model_id": mid.strip(), "npu_index": npu})
+                sess_probe = registry.get_session_for_model(
+                    self._required_capability(),
+                    tid or mid.strip(),
+                    npu,
+                    include_remote=True,
+                    node_id=nid or None,
+                    replica=rep,
+                )
+                pins.append({
+                    "model_id": mid.strip(),
+                    "npu_index": npu,
+                    "node_id": getattr(sess_probe, "node_id", "") if getattr(sess_probe, "is_remote", False) else (nid or ""),
+                    "replica": rep,
+                    "target_id": tid,
+                    "device_name": getattr(sess_probe, "device_name", "") if getattr(sess_probe, "is_remote", False) else "",
+                    "is_remote": bool(getattr(sess_probe, "is_remote", False)),
+                })
         else:
-            # 单实例路径：model_id 已在上面校验过 running；没给就自动挑。
-            pins = [{"model_id": chosen_model_id, "npu_index": None}]
+            from app.core.compute.remote_session import parse_target_id
+            _sp = parse_target_id(chosen_model_id)
+            _dev = ""
+            _is_rem = False
+            _nid = ""
+            _npu = None
+            _rep = None
+            _mid = chosen_model_id
+            if _sp is not None:
+                _mid = _sp.model_id
+                _npu = _sp.npu_index
+                _rep = _sp.replica
+                if _sp.is_remote:
+                    _nid = _sp.node_id
+                    _is_rem = True
+                    try:
+                        _probe = registry.get_session_for_model(
+                            self._required_capability(), chosen_model_id, include_remote=True
+                        )
+                        _dev = getattr(_probe, "device_name", "") or ""
+                    except Exception:  # noqa: BLE001
+                        pass
+            pins = [{
+                "model_id": _mid,
+                "npu_index": _npu,
+                "node_id": _nid,
+                "replica": _rep,
+                "target_id": chosen_model_id,
+                "device_name": _dev,
+                "is_remote": _is_rem,
+            }]
 
         with self._lock:
             self._enabled = True
@@ -1638,18 +1683,32 @@ class WdnaiDetector:
         复用同签名的 slot，所以改勾选后重启检测不会丢掉正在跑的线程。
         """
         self._stop_event.clear()
-        wanted = [(p.get("model_id") or "", p.get("npu_index"))
-                  for p in pins] or [("", None)]
+        wanted = [
+            (
+                p.get("model_id") or "",
+                p.get("npu_index"),
+                p.get("node_id") or "",
+                p.get("replica"),
+                p.get("target_id") or "",
+                p.get("device_name") or "",
+                bool(p.get("is_remote")),
+            )
+            for p in pins
+        ] or [("", None, "", None, "", "", False)]
         old = self._slots
         new_slots: List[_InferSlot] = []
-        for mid, npu in wanted:
+        for mid, npu, nid, rep, tid, dev, is_rem in wanted:
             reused = next(
                 (s for s in old
                  if s.model_id == mid and s.npu_index == npu
+                 and s.node_id == nid and s.replica == rep
+                 and s.target_id == tid
                  and (s.thread is None or s.thread.is_alive())
                  and not s._retired), None)
             new_slots.append(reused or _InferSlot(
-                model_id=mid, npu_index=npu, maxsize=self.ITEM_QUEUE_MAX))
+                model_id=mid, npu_index=npu, maxsize=self.ITEM_QUEUE_MAX,
+                node_id=nid, replica=rep, target_id=tid,
+                device_name=dev, is_remote=is_rem))
         # 没被复用的旧 slot：发 sentinel 让线程退出
         for s in old:
             if s in new_slots:
@@ -1962,16 +2021,20 @@ judge_score: Optional[float] = None,
             # ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」
             #   （见 ``registry._disabled_reason``）。
             if pin:
-                # slot 钉死的实例：同一 worker 进程的句柄不可重入，K 条线程
-                # 挤一个实例等于串行。
+                # slot 钉死的实例（本机或局域网远端板子）。
+                p_mid = pin[0]
+                p_npu = pin[1] if len(pin) > 1 else None
+                p_nid = pin[2] if len(pin) > 2 else None
+                p_rep = pin[3] if len(pin) > 3 else None
                 sess = _registry.get_session_for_model(
-                    _required_cap, pin[0], pin[1], include_remote=False)
+                    _required_cap, p_mid, p_npu,
+                    include_remote=True, node_id=p_nid, replica=p_rep)
             elif self._chosen_model_id:
                 sess = _registry.get_session_for_model(
-                    _required_cap, self._chosen_model_id, include_remote=False)
+                    _required_cap, self._chosen_model_id, include_remote=True)
             else:
                 sess = _registry.get_session(_required_cap,
-                                              include_remote=False)
+                                              include_remote=True)
         except RuntimeError as e:
             LOG.warning(
                 "frame infer: capability disabled (%s): %s",
@@ -3150,6 +3213,9 @@ judge_score: Optional[float] = None,
                     ev.channel = channel
                     ev.model_id = slot.model_id
                     ev.npu_index = slot.npu_index
+                    ev.node_id = slot.node_id
+                    ev.device_name = slot.device_name
+                    ev.is_remote = slot.is_remote
                     ev.ts = _video_ts
                     ev.video_ts = _video_ts
                     self._next_event_id += 1

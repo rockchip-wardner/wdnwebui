@@ -255,7 +255,7 @@
   function renderTtsHint() {
     if (!el.ttsHint) return;
     if (state.ttsReady) {
-      el.ttsHint.textContent = "文本合成 · 板端 TTS";
+      el.ttsHint.textContent = "文本合成 · TTS 已就绪";
       el.ttsHint.classList.remove("is-bad");
     } else if (state.ttsLoading) {
       el.ttsHint.textContent = "TTS 模型加载中…";
@@ -972,6 +972,10 @@
     }
     const v = currentVoice();
     if (v) form.append("ref_speaker", v.id);
+    const avatarModel = window.getModelPickTarget?.("dh-avatar-model-pick");
+    if (avatarModel) form.append("avatar_model_id", avatarModel);
+    const ttsModel = window.getModelPickTarget?.("dh-tts-model-pick");
+    if (ttsModel) form.append("tts_model_id", ttsModel);
 
     try {
       const data = await post(API + "/speak-text", form);
@@ -1577,6 +1581,8 @@
   loadVoices();
   refreshTtsState();
   updateTextCount();
+  window.loadModelPick?.("dh-avatar-model-pick", "swcap_avatar_render", "dh.avatar_model_id");
+  window.loadModelPick?.("dh-tts-model-pick", "swcap_text_to_speech", "dh.tts_model_id");
   state.statusTimer = setInterval(refreshStatus, 3000);
   // TTS 能力就绪状态单独轮询（5 s）—— 用户可能在算力页随时启用/停用
   state.ttsTimer = setInterval(refreshTtsState, 5000);

@@ -64,9 +64,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.compute.registry import (
@@ -717,8 +718,45 @@ async def start_instance(req: InstanceRequest) -> dict:
             "errors": errors, "snapshot": reg.snapshot()}
 
 
+def _is_remote_control_request(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    return (request.headers.get("x-wdn-remote-control") or "").strip() == "1"
+
+
+def _format_consumers_brief(consumers: List[dict]) -> str:
+    parts: List[str] = []
+    for c in consumers or []:
+        dev = str(c.get("device_name") or c.get("peer_ip") or c.get("node_id") or "设备")
+        app_t = str(c.get("app_title") or c.get("app_id") or "应用")
+        tag = "推理中" if c.get("inferring") else (
+            f"排队 {c.get('queue_count')}" if (c.get("queue_count") or 0) > 0 else "已选定"
+        )
+        parts.append(f"{dev}·{app_t}({tag})")
+    return "、".join(parts)
+
+
+def _assert_not_in_use_for_remote(
+    model_id: str,
+    npu_index: Optional[int] = None,
+    replica: Optional[int] = None,
+) -> None:
+    from app.core.compute.usage import get_usage_manager
+    consumers = get_usage_manager().model_consumers(
+        model_id, npu_index=npu_index, replica=replica
+    )
+    if consumers:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"模型 {model_id} 当前正被占用（{_format_consumers_brief(consumers)}），"
+                "不允许通过远端操作关闭或重启（请等待应用退出或到本机操作）"
+            ),
+        )
+
+
 @router.delete("/compute/instances")
-async def stop_instance(req: StopInstanceRequest) -> dict:
+async def stop_instance(req: StopInstanceRequest, request: Request) -> dict:
     """用户在算力配置页点"禁用"——卸载模型**并关闭 worker 进程**。
 
     走 :meth:`ComputeRegistry.stop_instance_local`，顺序是
@@ -753,7 +791,10 @@ async def stop_instance(req: StopInstanceRequest) -> dict:
         409: 排队等过渡态结束超时（模型还在启动/关闭中）。
     """
     reg = get_registry()
+    is_remote_ctrl = _is_remote_control_request(request)
     npu = req.npu_index
+    if is_remote_ctrl:
+        _assert_not_in_use_for_remote(req.model, npu, req.replica)
     want = {npu} if npu is not None else None
     # 过渡态先判 —— 停止期间 unload 的乐观写会把 npu_index 重置成 -1，
     # 按卡号查会「找不到」→ 误报 404（用户看到的「关闭一个正在关闭中
@@ -831,6 +872,8 @@ async def stop_instance(req: StopInstanceRequest) -> dict:
                     status_code=409,
                     detail=(f"{req.model} 正在启动中，请稍后重试"),
                 )
+            if is_remote_ctrl:
+                _assert_not_in_use_for_remote(req.model, npu, req.replica)
             reg.stop_instance_local(req.model, npu, req.replica)
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -838,7 +881,7 @@ async def stop_instance(req: StopInstanceRequest) -> dict:
 
 
 @router.post("/compute/restart")
-async def restart_instance(req: RestartRequest) -> dict:
+async def restart_instance(req: RestartRequest, request: Request) -> dict:
     """用户在算力配置页点"重启"——Q3 4 步：
       1. RPC ``unload``
       2. RPC ``shutdown``
@@ -850,6 +893,9 @@ async def restart_instance(req: RestartRequest) -> dict:
     仅 spawned 允许；adopted peer → 403。
     """
     reg = get_registry()
+    is_remote_ctrl = _is_remote_control_request(request)
+    if is_remote_ctrl:
+        _assert_not_in_use_for_remote(req.model)
     # restart = unload + spawn,过渡态中做必然撞车(rc=-6 / 显存不归还)。
     kinds = _transitions_of(reg, req.model, None)
     if kinds:
@@ -865,6 +911,8 @@ async def restart_instance(req: RestartRequest) -> dict:
     _require_owned(inst, "重启")
     try:
         with reg.model_op_lock(req.model):
+            if is_remote_ctrl:
+                _assert_not_in_use_for_remote(req.model)
             reg.restart_instance_local(req.model)
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1062,12 +1110,863 @@ async def refresh_models() -> dict:
     """
     reg = get_registry()
     changed = refresh_model_presets()
+    if changed:
+        reg._notify_cluster_change("refresh_models")
     return {
         "ok": True,
         "changed": changed,
         "installed": sorted(MODEL_PRESETS.keys()),
         "snapshot": reg.snapshot(),
     }
+
+
+# --------------------------------------------------------------------------- #
+# LAN Cluster: authoritative local state & remote peer control proxy          #
+# --------------------------------------------------------------------------- #
+def _build_local_cluster_state() -> dict:
+    from app.system.api.system_monitor import get_cluster_telemetry_nonblocking
+
+    reg = get_registry()
+    telemetry = get_cluster_telemetry_nonblocking()
+    return reg.local_cluster_snapshot(telemetry=telemetry)
+
+
+@router.get("/cluster/state")
+async def get_cluster_state(response: Response) -> dict:
+    """Authoritative local compute state of THIS board for LAN cluster peers.
+
+    Includes this board's NPU cards, full installed model catalog, live local
+    instances, and cached NPU/SoC memory telemetry. Never includes remote peers.
+    """
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return _build_local_cluster_state()
+
+
+@router.post("/cluster/stop-all")
+async def cluster_stop_all(request: Request) -> dict:
+    """Stop and fully tear down ALL idle local models on THIS board.
+
+    When invoked via remote control (``X-WDN-Remote-Control: 1``), any model
+    currently occupied by local or remote consumers (inferring, queued, or
+    selected in an app dropdown) is preserved and reported in ``skipped``.
+    If all running models are occupied, returns HTTP 409.
+    """
+    from app.core.compute.usage import get_usage_manager
+
+    reg = get_registry()
+    usage = get_usage_manager()
+    is_remote_ctrl = _is_remote_control_request(request)
+    stopped: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    with reg._lock:
+        local_models = sorted({
+            inst.model_id
+            for inst in reg._instances.values()
+            if inst._source in ("spawned", "adopted_local")
+        })
+
+    for mid in local_models:
+        if is_remote_ctrl:
+            consumers = usage.model_consumers(mid)
+            if consumers:
+                skipped.append({
+                    "model_id": mid,
+                    "consumers": consumers,
+                    "reason": f"{mid} 正被占用（{_format_consumers_brief(consumers)}）",
+                })
+                continue
+        try:
+            kinds = _transitions_of(reg, mid, None)
+            if "loading" in kinds:
+                ok = await _await_quiet(reg, mid, None, _QUEUE_WAIT_LOADING_S)
+                if not ok:
+                    errors.append(f"{mid}: 等待启动结束超时")
+                    continue
+            elif "stopping" in kinds:
+                await _await_quiet(reg, mid, None, _QUEUE_WAIT_STOPPING_S)
+                if mid not in stopped:
+                    stopped.append(mid)
+                continue
+
+            def _do_stop(m: str = mid) -> bool:
+                with reg.model_op_lock(m):
+                    if is_remote_ctrl:
+                        cs = usage.model_consumers(m)
+                        if cs:
+                            skipped.append({
+                                "model_id": m,
+                                "consumers": cs,
+                                "reason": f"{m} 正被占用（{_format_consumers_brief(cs)}）",
+                            })
+                            return False
+                    local_insts = [
+                        i for i in reg._instances_of(m)
+                        if i._source in ("spawned", "adopted_local")
+                    ]
+                    if not local_insts:
+                        return False
+                    reg.stop_instance_local(m)
+                    return True
+
+            did_stop = await asyncio.to_thread(_do_stop)
+            if did_stop and mid not in stopped:
+                stopped.append(mid)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{mid}: {e}")
+
+    reg._notify_cluster_change("cluster_stop_all")
+    if is_remote_ctrl and skipped and not stopped and not errors:
+        reasons = "；".join(s["reason"] for s in skipped)
+        raise HTTPException(
+            status_code=409,
+            detail=f"全部运行中模型均正被占用，无法通过远端关闭：{reasons}",
+        )
+    return {
+        "ok": not errors,
+        "stopped": stopped,
+        "skipped": skipped,
+        "errors": errors,
+        "state": _build_local_cluster_state(),
+    }
+
+
+async def _proxy_peer_action(
+    node_id: str,
+    method: str,
+    path: str,
+    body: Any = None,
+    timeout: float = 135.0,
+) -> dict:
+    """Proxy an explicit remote compute control call to peer ``node_id``."""
+    from app.core.compute.cluster import get_cluster_manager
+
+    cm = get_cluster_manager()
+    try:
+        status_code, remote_body = await asyncio.to_thread(
+            cm.proxy_request,
+            node_id,
+            method,
+            path,
+            json_body=body,
+            headers={"X-WDN-Remote-Control": "1"},
+            timeout=timeout,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+    if status_code >= 400:
+        if isinstance(remote_body, dict) and remote_body.get("detail") is not None:
+            detail = remote_body["detail"]
+        elif isinstance(remote_body, str) and remote_body.strip():
+            detail = remote_body.strip()
+        else:
+            detail = f"远端设备返回 HTTP {status_code}"
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    ok = True
+    if isinstance(remote_body, dict) and "ok" in remote_body:
+        ok = bool(remote_body["ok"])
+    return {
+        "ok": ok,
+        "node_id": node_id,
+        "remote": remote_body,
+        "snapshot": get_registry().snapshot(),
+    }
+
+
+@router.get("/compute/peers")
+async def list_compute_peers(response: Response) -> dict:
+    """List all discovered online LAN boards and their latest compute snapshots."""
+    from app.core.compute.cluster import get_cluster_manager
+
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return {"peers": get_cluster_manager().list_peer_snapshots()}
+
+
+@router.post("/compute/peers/{node_id}/sync")
+async def sync_compute_peer(node_id: str) -> dict:
+    """Immediately re-fetch ``/api/cluster/state`` from peer ``node_id``."""
+    from app.core.compute.cluster import get_cluster_manager
+
+    cm = get_cluster_manager()
+    if cm.get_peer(node_id) is None:
+        raise HTTPException(status_code=404, detail=f"远端设备 {node_id!r} 不在线")
+    ok = await asyncio.to_thread(cm.sync_peer, node_id)
+    return {"ok": ok, "node_id": node_id, "snapshot": get_registry().snapshot()}
+
+
+@router.post("/compute/peers/{node_id}/instances")
+async def start_peer_instance(
+    node_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    """Enable a model on remote board ``node_id`` (proxies to its ``POST /api/compute/instances``)."""
+    if not isinstance(payload, dict) or not payload.get("model"):
+        raise HTTPException(status_code=422, detail="缺少必填字段 model")
+    return await _proxy_peer_action(
+        node_id, "POST", "/api/compute/instances", body=payload, timeout=135.0
+    )
+
+
+@router.delete("/compute/peers/{node_id}/instances")
+async def stop_peer_instance(
+    node_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    """Disable/stop a model on remote board ``node_id`` (proxies to its ``DELETE /api/compute/instances``)."""
+    if not isinstance(payload, dict) or not payload.get("model"):
+        raise HTTPException(status_code=422, detail="缺少必填字段 model")
+    return await _proxy_peer_action(
+        node_id, "DELETE", "/api/compute/instances", body=payload, timeout=135.0
+    )
+
+
+@router.post("/compute/peers/{node_id}/restart")
+async def restart_peer_instance(
+    node_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    """Restart a model worker on remote board ``node_id``."""
+    if not isinstance(payload, dict) or not payload.get("model"):
+        raise HTTPException(status_code=422, detail="缺少必填字段 model")
+    return await _proxy_peer_action(
+        node_id, "POST", "/api/compute/restart", body=payload, timeout=60.0
+    )
+
+
+@router.post("/compute/peers/{node_id}/stop-all")
+async def stop_all_peer_instances(node_id: str) -> dict:
+    """Stop and tear down all models running on remote board ``node_id``."""
+    return await _proxy_peer_action(
+        node_id, "POST", "/api/cluster/stop-all", body={}, timeout=150.0
+    )
+
+
+@router.post("/compute/peers/{node_id}/refresh-models")
+async def refresh_peer_models(node_id: str) -> dict:
+    """Rescan the installed models directory on remote board ``node_id``."""
+    return await _proxy_peer_action(
+        node_id, "POST", "/api/compute/refresh-models", body={}, timeout=15.0
+    )
+
+
+@router.post("/compute/peers/{node_id}/clear-errors")
+async def clear_peer_errors(
+    node_id: str,
+    payload: Optional[dict[str, Any]] = Body(default=None),
+) -> dict:
+    """Clear error states on remote board ``node_id``."""
+    return await _proxy_peer_action(
+        node_id, "POST", "/api/compute/clear-errors",
+        body=payload if isinstance(payload, dict) else {"model_id": None},
+        timeout=15.0,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Usage heartbeat / cross-board selection lease endpoints                     #
+# --------------------------------------------------------------------------- #
+@router.post("/compute/usage/heartbeat")
+async def compute_usage_heartbeat(payload: dict[str, Any] = Body(...)) -> dict:
+    """Browser tab heartbeat: registers selected model targets & returns 5-min idle status."""
+    from app.core.compute.usage import get_usage_manager
+
+    client_id = str(payload.get("client_id") or "").strip()
+    app_id = str(payload.get("app_id") or "").strip()
+    app_title = str(payload.get("app_title") or "").strip()
+    raw_targets = payload.get("targets")
+    targets = [str(t) for t in raw_targets if t] if isinstance(raw_targets, list) else []
+    return get_usage_manager().handle_browser_heartbeat(
+        client_id=client_id,
+        app_id=app_id,
+        app_title=app_title,
+        targets=targets,
+    )
+
+
+async def _parse_release_body(request: Request) -> dict[str, Any]:
+    import json
+    try:
+        raw = await request.body()
+        if not raw:
+            return {}
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+@router.post("/compute/usage/release")
+@router.delete("/compute/usage/release")
+async def compute_usage_release(request: Request) -> dict:
+    """Immediately release a browser tab's local & forwarded peer model leases."""
+    from app.core.compute.usage import get_usage_manager
+
+    data = await _parse_release_body(request)
+    client_id = str(data.get("client_id") or request.query_params.get("client_id") or "").strip()
+    app_id = str(data.get("app_id") or request.query_params.get("app_id") or "").strip() or None
+    if client_id:
+        get_usage_manager().handle_browser_release(client_id=client_id, app_id=app_id)
+    return {"ok": True}
+
+
+@router.post("/cluster/usage/lease")
+async def cluster_usage_lease_upsert(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    """Inbound peer lease heartbeat: records remote app's model selection on THIS board."""
+    from app.core.compute.usage import get_usage_manager
+
+    node_id = str(payload.get("node_id") or "").strip()
+    device_name = str(payload.get("device_name") or "").strip()
+    peer_ip = str(payload.get("peer_ip") or (request.client.host if request.client else "") or "").strip()
+    client_id = str(payload.get("client_id") or "").strip()
+    app_id = str(payload.get("app_id") or "").strip()
+    app_title = str(payload.get("app_title") or "").strip()
+    raw_targets = payload.get("targets") or []
+    targets: list[tuple[str, int, int]] = []
+    if isinstance(raw_targets, list):
+        for item in raw_targets:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("model_id") or "").strip()
+            if not mid:
+                continue
+            npu = item.get("npu_index")
+            rep = item.get("replica")
+            targets.append((
+                mid,
+                int(npu) if isinstance(npu, int) and not isinstance(npu, bool) else -1,
+                int(rep) if isinstance(rep, int) and not isinstance(rep, bool) else 0,
+            ))
+    if node_id and client_id and app_id:
+        get_usage_manager().update_lease(
+            node_id=node_id,
+            device_name=device_name or peer_ip or node_id,
+            peer_ip=peer_ip,
+            client_id=client_id,
+            app_id=app_id,
+            app_title=app_title,
+            targets=targets,
+            is_remote=True,
+        )
+    return {"ok": True}
+
+
+@router.delete("/cluster/usage/lease")
+async def cluster_usage_lease_delete(
+    request: Request,
+    payload: Optional[dict[str, Any]] = Body(default=None),
+) -> dict:
+    """Inbound peer lease release: removes remote app's model selection on THIS board."""
+    from app.core.compute.usage import get_usage_manager
+
+    data = payload if isinstance(payload, dict) else await _parse_release_body(request)
+    node_id = str(data.get("node_id") or "").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    app_id = str(data.get("app_id") or "").strip() or None
+    if node_id and client_id:
+        get_usage_manager().release_lease(
+            node_id=node_id, client_id=client_id, app_id=app_id
+        )
+    return {"ok": True}
+
+
+def _extract_remote_caller(payload: dict[str, Any], request: Optional[Request]) -> dict[str, Any]:
+    raw = payload.get("caller") if isinstance(payload.get("caller"), dict) else {}
+    peer_ip = str(raw.get("peer_ip") or (request.client.host if request and request.client else "") or "").strip()
+    node_id = str(raw.get("node_id") or peer_ip or "remote").strip()
+    device_name = str(raw.get("device_name") or peer_ip or node_id).strip()
+    app_id = str(raw.get("app_id") or "remote-app").strip()
+    app_title = str(raw.get("app_title") or "").strip()
+    return {
+        "node_id": node_id,
+        "device_name": device_name,
+        "peer_ip": peer_ip,
+        "app_id": app_id,
+        "app_title": app_title,
+        "is_remote": True,
+    }
+
+
+def _session_slot(local_sess: Any, fallback_npu: Optional[int], fallback_rep: Optional[int]) -> tuple[int, int]:
+    inst_ref = getattr(local_sess, "_inst_ref", None)
+    n = getattr(inst_ref, "npu_index", None) if inst_ref is not None else getattr(local_sess, "npu_index", None)
+    r = getattr(inst_ref, "replica", None) if inst_ref is not None else getattr(local_sess, "replica", None)
+    npu_v = n if isinstance(n, int) and not isinstance(n, bool) else (
+        int(fallback_npu) if isinstance(fallback_npu, int) and not isinstance(fallback_npu, bool) else -1
+    )
+    rep_v = r if isinstance(r, int) and not isinstance(r, bool) else (
+        int(fallback_rep) if isinstance(fallback_rep, int) and not isinstance(fallback_rep, bool) else 0
+    )
+    return npu_v, rep_v
+
+
+# --------------------------------------------------------------------------- #
+# Cross-board HTTPS inference server endpoints (/api/cluster/infer/*)         #
+# --------------------------------------------------------------------------- #
+def _resolve_local_infer_session(
+    model_id: str,
+    npu_index: Optional[int] = None,
+    replica: Optional[int] = None,
+) -> Any:
+    """Look up a strictly-local running ``LLMRPCSession`` on this board."""
+    mid = (model_id or "").strip()
+    if not mid:
+        raise HTTPException(status_code=400, detail="缺少必填字段 model_id")
+    reg = get_registry()
+    try:
+        return reg.get_local_session_by_target(
+            mid, npu_index=npu_index, replica=replica
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+
+
+def _recv_exact(conn: Any, n: int) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _start_remote_pcm_bridge(ev_q: Any) -> tuple[str, Any, Any]:
+    """Create a temporary AF_UNIX server socket to capture worker TTS PCM chunks
+    and push them onto ``ev_q`` as base64 ``audio_chunk`` NDJSON events."""
+    import base64
+    import os
+    import socket as _socket
+    import struct
+    import threading
+    import uuid
+
+    sock_path = f"/tmp/wdn_remote_pcm_{uuid.uuid4().hex[:12]}.sock"
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(1)
+    srv.settimeout(1.0)
+    stop_evt = threading.Event()
+
+    def _reader() -> None:
+        conn = None
+        try:
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    break
+                except _socket.timeout:
+                    continue
+                except OSError:
+                    return
+            if conn is None:
+                return
+            conn.settimeout(5.0)
+            while not stop_evt.is_set():
+                try:
+                    hdr = _recv_exact(conn, 12)
+                except _socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if hdr is None:
+                    break
+                _sr, _ch, n_samples = struct.unpack("<III", hdr)
+                n_bytes = int(n_samples) * 4
+                if n_bytes <= 0 or n_bytes > 16 * 1024 * 1024:
+                    break
+                try:
+                    pcm = _recv_exact(conn, n_bytes)
+                except OSError:
+                    break
+                if pcm is None:
+                    break
+                ev_q.put({
+                    "type": "audio_chunk",
+                    "data_b64": base64.b64encode(hdr + pcm).decode("ascii"),
+                })
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                srv.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+    th = threading.Thread(target=_reader, name="wdn-remote-pcm", daemon=True)
+    th.start()
+    return sock_path, stop_evt, th
+
+
+def _resolve_infer_target(payload: dict[str, Any]) -> tuple[str, Any, int, int]:
+    model_id = str(payload.get("model_id") or "").strip()
+    npu_index = payload.get("npu_index")
+    replica = payload.get("replica")
+    npu_opt = int(npu_index) if isinstance(npu_index, int) and not isinstance(npu_index, bool) else None
+    rep_opt = int(replica) if isinstance(replica, int) and not isinstance(replica, bool) else None
+    local_sess = _resolve_local_infer_session(
+        model_id, npu_index=npu_opt, replica=rep_opt,
+    )
+    sess_npu, sess_rep = _session_slot(local_sess, npu_opt, rep_opt)
+    return model_id, local_sess, sess_npu, sess_rep
+
+
+@router.post("/cluster/infer/dispatch")
+async def cluster_infer_dispatch(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+):
+    import json
+    import queue
+    import threading
+
+    from app.core.compute.proxy import (
+        _CONTROL_TIMEOUT_MS,
+        _THINKING_SUPPORTED,
+        _is_infer_timeout,
+        _schedule_recovery,
+    )
+    from app.core.compute.remote_session import (
+        decode_http_attachments,
+        encode_http_attachments_out,
+    )
+    from app.core.compute.usage import InferQueueError, get_usage_manager
+    from app.core.thinking import effective_thinking
+
+    model_id, local_sess, sess_npu, sess_rep = _resolve_infer_target(payload)
+    caller_meta = _extract_remote_caller(payload, request)
+
+    prompt = str(payload.get("prompt") or "")
+    raw_atts = payload.get("attachments") or []
+    options = dict(payload.get("options") or {})
+    want_stream = bool(payload.get("stream"))
+    want_audio = bool(payload.get("stream_audio"))
+
+    ev_q: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
+    cancel_evt = threading.Event()
+    usage = get_usage_manager()
+
+    def _run_worker() -> None:
+        pcm_stop = None
+        pcm_th = None
+        try:
+            atts = decode_http_attachments(raw_atts)
+            desired = effective_thinking(options.get("enable_thinking", False))
+            options["enable_thinking"] = desired
+            options.pop("tts_pcm_socket_path", None)
+
+            # Cross-board Higgs TTS: if caller board doesn't have local Higgs
+            # voice wav files, resolve ref_speaker on THIS receiving board.
+            _spec_kind = str(getattr(getattr(local_sess, "spec", None), "kind", "") or "")
+            if _spec_kind == "higgs_tts" or "higgs" in model_id.lower():
+                import os as _os
+                _cur_wav = str(options.get("ref_wav") or "").strip()
+                if not _cur_wav or not _os.path.isfile(_cur_wav):
+                    try:
+                        from wdnapps_audio_chat.cards.tts.service import (
+                            higgs_default_voice,
+                            higgs_voice_meta,
+                            higgs_voice_ref_path,
+                        )
+                        _hv = (
+                            str(options.get("ref_speaker") or "").strip()
+                            or higgs_default_voice()
+                        )
+                        _hp = higgs_voice_ref_path(_hv) if _hv else None
+                        if _hp is None:
+                            _hv = higgs_default_voice()
+                            _hp = higgs_voice_ref_path(_hv) if _hv else None
+                        if _hp is not None:
+                            options["ref_wav"] = str(_hp)
+                            _hm = higgs_voice_meta(_hv)
+                            if not options.get("ref_text") and _hm.get("ref_text"):
+                                options["ref_text"] = str(_hm["ref_text"]).strip()
+                            if not options.get("ref_seconds") and _hm.get("ref_seconds"):
+                                try:
+                                    options["ref_seconds"] = int(_hm["ref_seconds"])
+                                except (TypeError, ValueError):
+                                    pass
+                    except Exception as _he:  # noqa: BLE001
+                        LOG.debug("cluster_infer_dispatch higgs voice resolve skipped: %s", _he)
+
+            svc_name = getattr(local_sess, "service_name", model_id) or model_id
+
+            def _on_delta(chunk: str) -> None:
+                if chunk:
+                    ev_q.put({"type": "delta", "text": chunk})
+
+            with usage.infer_slot(
+                model_id,
+                sess_npu,
+                sess_rep,
+                is_remote=True,
+                caller=caller_meta,
+                cancel_event=cancel_evt,
+            ):
+                if want_audio:
+                    sock_path, pcm_stop, pcm_th = _start_remote_pcm_bridge(ev_q)
+                    options["tts_pcm_socket_path"] = sock_path
+
+                if _THINKING_SUPPORTED.get(svc_name) is not False or desired:
+                    try:
+                        local_sess.call_op(
+                            "set_thinking_mode",
+                            {"enable_thinking": desired},
+                            timeout_ms=_CONTROL_TIMEOUT_MS,
+                        )
+                        _THINKING_SUPPORTED[svc_name] = True
+                    except Exception as te:  # noqa: BLE001
+                        if "unknown op" in str(te).lower():
+                            _THINKING_SUPPORTED[svc_name] = False
+
+                text, att_out = asyncio.run(
+                    local_sess._dispatch(  # noqa: SLF001
+                        prompt,
+                        atts,
+                        on_delta=_on_delta if want_stream else None,
+                        **options,
+                    )
+                )
+
+            if pcm_stop is not None:
+                # Let the last PCM packet flush through the Unix socket before done.
+                time.sleep(0.05)
+                pcm_stop.set()
+            if pcm_th is not None:
+                pcm_th.join(timeout=1.0)
+
+            perf = dict(getattr(local_sess, "last_perf", None) or {})
+            ev_q.put({
+                "type": "done",
+                "status": "ok",
+                "text": text or "",
+                "attachments_out": encode_http_attachments_out(att_out),
+                "perf": perf,
+                "stopped": False,
+            })
+        except Exception as exc:  # noqa: BLE001
+            if not isinstance(exc, InferQueueError) and _is_infer_timeout(exc):
+                _schedule_recovery(model_id)
+            if pcm_stop is not None:
+                pcm_stop.set()
+            if pcm_th is not None:
+                pcm_th.join(timeout=0.5)
+            ev_q.put({
+                "type": "error",
+                "status": "error",
+                "error": str(exc) if isinstance(exc, InferQueueError) else f"{type(exc).__name__}: {exc}",
+            })
+        finally:
+            ev_q.put(None)
+
+    threading.Thread(
+        target=_run_worker,
+        name=f"wdn-infer-srv-{model_id[:16]}",
+        daemon=True,
+    ).start()
+
+    async def _ndjson_stream():
+        last_ping = time.monotonic()
+        try:
+            while True:
+                try:
+                    item = await asyncio.to_thread(ev_q.get, True, 1.0)
+                except queue.Empty:
+                    if await request.is_disconnected():
+                        cancel_evt.set()
+                        break
+                    now_m = time.monotonic()
+                    if now_m - last_ping >= 8.0:
+                        last_ping = now_m
+                        yield '{"type":"ping"}\n'
+                    continue
+                if item is None:
+                    break
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+        finally:
+            cancel_evt.set()
+
+    return StreamingResponse(
+        _ndjson_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/cluster/infer/embed-text")
+async def cluster_infer_embed_text(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    from app.core.compute.usage import InferQueueFullError, get_usage_manager
+
+    model_id, local_sess, sess_npu, sess_rep = _resolve_infer_target(payload)
+    caller_meta = _extract_remote_caller(payload, request)
+    text = str(payload.get("text") or "")
+
+    def _run():
+        with get_usage_manager().infer_slot(
+            model_id, sess_npu, sess_rep, is_remote=True, caller=caller_meta
+        ):
+            return local_sess.embed_text(text)
+
+    try:
+        vec = await asyncio.to_thread(_run)
+    except InferQueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    import numpy as np
+    return {"status": "ok", "vec": np.asarray(vec, dtype=np.float32).reshape(-1).tolist()}
+
+
+@router.post("/cluster/infer/embed-video")
+async def cluster_infer_embed_video(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    from app.core.compute.remote_session import decode_http_attachments
+    from app.core.compute.usage import InferQueueFullError, get_usage_manager
+    from wdnai.attachment import ImageAttachment
+
+    model_id, local_sess, sess_npu, sess_rep = _resolve_infer_target(payload)
+    caller_meta = _extract_remote_caller(payload, request)
+    prompt = str(payload.get("prompt") or "")
+    raw_frames = payload.get("frames") or []
+
+    def _run():
+        decoded = decode_http_attachments(raw_frames)
+        imgs = [a.images[0] for a in decoded if isinstance(a, ImageAttachment) and a.images]
+        if not imgs:
+            raise RuntimeError("embed_video 未收到有效图像帧")
+        with get_usage_manager().infer_slot(
+            model_id, sess_npu, sess_rep, is_remote=True, caller=caller_meta
+        ):
+            return local_sess.embed_video(imgs, prompt=prompt)
+
+    try:
+        vec = await asyncio.to_thread(_run)
+    except InferQueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    import numpy as np
+    return {"status": "ok", "vec": np.asarray(vec, dtype=np.float32).reshape(-1).tolist()}
+
+
+@router.post("/cluster/infer/avatar-render")
+async def cluster_infer_avatar_render(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict:
+    import base64
+    from app.core.compute.remote_session import _pack_video_frames
+    from app.core.compute.usage import InferQueueFullError, get_usage_manager
+
+    model_id, local_sess, sess_npu, sess_rep = _resolve_infer_target(payload)
+    caller_meta = _extract_remote_caller(payload, request)
+    audio_b64 = payload.get("audio_b64") or ""
+    if not audio_b64:
+        raise HTTPException(status_code=400, detail="缺少 audio_b64")
+    audio = base64.b64decode(audio_b64)
+    avatar_id = str(payload.get("avatar_id") or "")
+    if not avatar_id:
+        raise HTTPException(status_code=400, detail="缺少 avatar_id")
+
+    def _run():
+        with get_usage_manager().infer_slot(
+            model_id, sess_npu, sess_rep, is_remote=True, caller=caller_meta
+        ):
+            return local_sess.render_avatar(
+                audio,
+                avatar_id=avatar_id,
+                fps=int(payload.get("fps") or 30),
+                stride=float(payload.get("stride") or 1.0),
+                sample_rate=int(payload.get("sample_rate") or 16000),
+                n_channels=int(payload.get("n_channels") or 1),
+                sample_width=int(payload.get("sample_width") or 2),
+                out_dir=None,
+                frame_offset=int(payload.get("frame_offset") or 0),
+                tail_pad=bool(payload.get("tail_pad", True)),
+                release_after=bool(payload.get("release_after", False)),
+            )
+
+    try:
+        summary, video = await asyncio.to_thread(_run)
+    except InferQueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+    video_out = None
+    if video is not None and getattr(video, "frames", None):
+        blob = _pack_video_frames(list(video.frames))
+        video_out = {
+            "data_b64": base64.b64encode(blob).decode("ascii"),
+            "fps": float(getattr(video, "fps", 30.0) or 30.0),
+            "width": int(getattr(video, "width", 0) or 0),
+            "height": int(getattr(video, "height", 0) or 0),
+            "n_frames": len(video.frames),
+        }
+    return {"status": "ok", "summary": summary or {}, "video": video_out}
+
+
+@router.post("/cluster/infer/op")
+async def cluster_infer_op(payload: dict[str, Any] = Body(...)) -> dict:
+    from app.core.compute.remote_session import ALLOWED_REMOTE_OPS
+
+    op = str(payload.get("op") or "").strip()
+    if op not in ALLOWED_REMOTE_OPS:
+        raise HTTPException(status_code=400, detail=f"不支持的远端 op: {op!r}")
+    _, local_sess, _, _ = _resolve_infer_target(payload)
+    op_payload = payload.get("payload")
+    if not isinstance(op_payload, dict):
+        op_payload = {}
+    try:
+        res = await asyncio.to_thread(local_sess.call_op, op, op_payload)
+        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+@router.post("/cluster/infer/stop")
+async def cluster_infer_stop(payload: dict[str, Any] = Body(...)) -> dict:
+    model_id = str(payload.get("model_id") or "").strip()
+    npu_index = payload.get("npu_index")
+    replica = payload.get("replica")
+    try:
+        local_sess = _resolve_local_infer_session(
+            model_id,
+            npu_index=int(npu_index) if isinstance(npu_index, int) and not isinstance(npu_index, bool) else None,
+            replica=int(replica) if isinstance(replica, int) and not isinstance(replica, bool) else None,
+        )
+    except HTTPException:
+        return {"status": "ok", "stopped": False}
+    try:
+        await asyncio.to_thread(local_sess.stop)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"status": "ok", "stopped": True}
 
 
 # --------------------------------------------------------------------------- #

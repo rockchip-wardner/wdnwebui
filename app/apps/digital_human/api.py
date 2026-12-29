@@ -185,6 +185,7 @@ async def post_speak(
     path: str | None = Form(default=None),
     avatar: str | None = Form(default=None),
     stride: str | None = Form(default=None),
+    avatar_model_id: str | None = Form(default=None),
 ) -> dict:
     """起一次「说话」作业。
 
@@ -205,6 +206,7 @@ async def post_speak(
         path = q_path
         avatar = request.query_params.get("avatar") or avatar
         stride = request.query_params.get("stride") or stride
+        avatar_model_id = request.query_params.get("avatar_model_id") or avatar_model_id
 
     if file is not None and file.filename:
         audio = _save_upload(file)
@@ -223,7 +225,8 @@ async def post_speak(
         if step is not None and step not in ALLOWED_STRIDES:
             raise HTTPException(400, "stride 只能是 {}".format(
                 " / ".join(str(x) for x in ALLOWED_STRIDES)))
-        job = svc.start(audio, avatar_id=avatar or None, stride=step)
+        job = svc.start(audio, avatar_id=avatar or None, stride=step,
+                        avatar_model_id=avatar_model_id or None)
     except AvatarError as exc:
         raise HTTPException(400, str(exc)) from exc
     except HTTPException:
@@ -245,6 +248,8 @@ async def post_speak_text(
     language: str = Form(default="auto"),
     volume: str = Form(default="0.1"),
     ref_speaker: str = Form(default=""),
+    avatar_model_id: str = Form(default=""),
+    tts_model_id: str = Form(default=""),
 ) -> dict:
     """起一次**流式**「说话」：文本 → 板端 TTS → 边合成边渲染。
 
@@ -264,6 +269,8 @@ async def post_speak_text(
         language = q.get("language") or language
         volume = q.get("volume") or volume
         ref_speaker = q.get("ref_speaker") or ref_speaker
+        avatar_model_id = q.get("avatar_model_id") or avatar_model_id
+        tts_model_id = q.get("tts_model_id") or tts_model_id
 
     legacy = ""
     if request.method == "GET":
@@ -296,6 +303,8 @@ async def post_speak_text(
             language=language or "auto",
             volume=max(0.0, min(1.0, vol)),
             ref_speaker=ref_speaker or "",
+            avatar_model_id=avatar_model_id or "",
+            tts_model_id=tts_model_id or "",
         )
     except AvatarError as exc:
         raise HTTPException(400, str(exc)) from exc

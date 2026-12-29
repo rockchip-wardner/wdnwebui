@@ -430,6 +430,13 @@ async def put_base_config(payload: BaseConfig) -> dict:
     (e.g. future ``power`` settings) are preserved."""
     section = payload.model_dump()
     snap = get_config().set_section("base", section)
+    try:
+        from app.core.compute.cluster import peek_cluster_manager
+        cm = peek_cluster_manager()
+        if cm is not None:
+            cm.notify_state_changed("config_base")
+    except Exception:  # noqa: BLE001
+        pass
     model_path = section.get("model_path") or ""
     resource_dir = section.get("resource_dir") or ""
     return {

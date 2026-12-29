@@ -109,7 +109,21 @@
                     <div class="dh-hint">默认 24 fps 最均衡 —— 边合成边播要留足余量就选 15 fps（30 fps 最清晰，但余量最小）</div>
                   </div>
 
-                  <!-- 左下：开始 —— 跟在台词框后面，符合「输入完就点发送」的习惯 -->
+                  <!-- 左下：推理模型选择 + 开始按钮 -->
+                  <div class="dh-model-picks" style="grid-column: 1 / -1;">
+                    <div class="wdn-model-pick-row">
+                      <label class="wdn-model-pick-label" for="dh-avatar-model-pick">形象渲染模型</label>
+                      <select id="dh-avatar-model-pick" class="wdn-model-pick" data-capability="swcap_avatar_render">
+                        <option value="">自动 (本机优先)</option>
+                      </select>
+                    </div>
+                    <div class="wdn-model-pick-row">
+                      <label class="wdn-model-pick-label" for="dh-tts-model-pick">语音合成模型</label>
+                      <select id="dh-tts-model-pick" class="wdn-model-pick" data-capability="swcap_text_to_speech">
+                        <option value="">自动 (本机优先)</option>
+                      </select>
+                    </div>
+                  </div>
                   <div class="dh-row dh-run-row">
                     <button id="dh-speak-btn" class="vd-btn" type="button">开始说话</button>
                     <button id="dh-cancel-btn" class="vd-btn hidden" type="button">取消</button>

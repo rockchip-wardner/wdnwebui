@@ -24,6 +24,19 @@
 .vtd-inst-row.is-remote { cursor: not-allowed; opacity: 0.55; }
 .vtd-inst-row.is-remote .vtd-inst-label { color: var(--muted); }
 .vtd-inst-empty { font-size: 0.75rem; color: var(--muted); }
+.vtd-inst-busy {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-family: var(--mono, monospace);
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.vtd-inst-busy.is-low  { background: #dcfce7; color: #15803d; }
+.vtd-inst-busy.is-mid  { background: #fef3c7; color: #b45309; }
+.vtd-inst-busy.is-high { background: #fee2e2; color: #b91c1c; }
 
 /* 事件来源卡号：多卡并行时用来区分"这条是 NPU0 还是 NPU1 算出来的"。
    通道号只说明"看的是第几路"，看不出"谁算的" —— 排查"是不是只有一张卡

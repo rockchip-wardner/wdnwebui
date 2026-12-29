@@ -463,13 +463,13 @@
           <div class="cc-col cc-col-peer">
             <header class="cc-col-head">
               <h3>网络算力</h3>
-              <span class="cc-col-hint">按远端设备分组（&lt;设备名&gt;@&lt;IP&gt;），每框内 4 张卡片；只读，不可启用 / 停用 / 重启</span>
+              <span class="cc-col-hint">局域网内全部在线设备（含未启用模型的空闲板），按 &lt;设备名&gt;@&lt;IP&gt; 分组，可直接远程启用 / 禁用 / 全部关闭</span>
             </header>
             <div class="cc-services cc-services-peer" id="cc-peer-cards">
               <div class="cc-peer-empty" id="cc-peer-empty">
                 <div class="cc-peer-empty-text">
-                  尚未发现 LAN 上的 peer compute worker。<br/>
-                  确认其他设备已启动 compute_worker 进程后等待约 5 秒，或刷新本页。
+                  尚未发现局域网内的其他 Wardner 设备。<br/>
+                  确认其他设备已启动 wdnwebui 服务且处于同一局域网后等待约 2~3 秒。
                 </div>
               </div>
             </div>

@@ -175,31 +175,97 @@ def tts_model_ids() -> List[str]:
 
 
 def tts_model_kind(model_id: str) -> str:
-    """``model_id`` 的 ``ModelSpec.kind``（取不到返回空串）。"""
+    """``model_id`` 的 ``ModelSpec.kind``（取不到返回空串）。支持 ``peer::`` / ``local::`` target_id。"""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    try:
+        from app.core.compute.remote_session import parse_target_id
+        spec = parse_target_id(raw)
+        if spec is not None and spec.model_id:
+            raw = spec.model_id
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from app.core.compute.workers import build_model_spec
-        return getattr(build_model_spec(model_id), "kind", "") or ""
+        kind = getattr(build_model_spec(raw), "kind", "") or ""
+        if kind:
+            return kind
     except Exception:  # noqa: BLE001
-        return ""
+        pass
+    if "higgs" in raw.lower():
+        return "higgs_tts"
+    return ""
 
 
 def tts_models() -> List[dict]:
-    """本机所有 TTS 模型的元信息（卡片「TTS 模型」下拉的数据源）。"""
+    """本机及局域网在线节点的所有 TTS 模型元信息（卡片「TTS 模型」下拉的数据源）。
+
+    - 凡是本机或任一在线局域网节点上正在运行的模型，``running`` 均为 ``True``；
+    - 仅安装在远端节点上（本机未安装）的 TTS 模型（例如远端已启用的
+      ``higgs-tts``）也会合并进来，确保本机下拉能完整看到并切换到该模型。
+    """
     presets = _tts_presets()
     out: List[dict] = []
+    seen_ids: set = set()
 
     running: set = set()
+    remote_meta: dict = {}
     try:
         from app.core.compute.registry import get_registry
-        for handle in get_registry().list_sessions(
-                "swcap_text_to_speech", include_remote=False):
+        reg = get_registry()
+        for handle in reg.list_sessions(
+                "swcap_text_to_speech", include_remote=True):
             mid = getattr(handle, "model_id", "") or ""
             if mid:
                 running.add(str(mid))
+        # 同时从 list_running_by_capability 和在线 cluster peers 中收集远端独有 TTS 模型
+        for inst in reg.list_running_by_capability("swcap_text_to_speech") or []:
+            mid = str(inst.get("model_id") or "").strip()
+            if not mid:
+                continue
+            running.add(mid)
+            if mid not in remote_meta:
+                remote_meta[mid] = {
+                    "label": str(inst.get("label") or mid),
+                    "running": True,
+                }
+        try:
+            from app.core.compute.cluster import get_cluster_manager
+            for peer in get_cluster_manager().list_peer_snapshots():
+                if not peer.get("online"):
+                    continue
+                for inst in (peer.get("instances") or []):
+                    caps = inst.get("capability_types") or []
+                    mid = str(inst.get("model_id") or "").strip()
+                    if not mid or "swcap_text_to_speech" not in caps:
+                        continue
+                    if inst.get("status") == "running":
+                        running.add(mid)
+                    if mid not in remote_meta:
+                        remote_meta[mid] = {
+                            "label": str(inst.get("label") or mid),
+                            "running": inst.get("status") == "running",
+                        }
+                for svc in (peer.get("services") or []):
+                    caps = svc.get("capability_types") or []
+                    mid = str(svc.get("model_id") or "").strip()
+                    if not mid or "swcap_text_to_speech" not in caps:
+                        continue
+                    if svc.get("status") == "running":
+                        running.add(mid)
+                    if mid not in remote_meta and svc.get("status") in ("running", "loading", "not_loaded"):
+                        remote_meta[mid] = {
+                            "label": str(svc.get("label") or mid),
+                            "running": svc.get("status") == "running",
+                        }
+        except Exception:  # noqa: BLE001
+            pass
     except Exception:  # noqa: BLE001 — registry 没就绪 ⇒ 全部按「没跑」处理
         pass
 
     for model_id in tts_model_ids():
+        seen_ids.add(model_id)
         preset = presets.get(model_id) or {}
         kind = tts_model_kind(model_id)
         item = {
@@ -213,6 +279,24 @@ def tts_models() -> List[dict]:
         }
         if kind == "higgs_tts":
             item["language_preset"] = False
+        out.append(item)
+
+    # 追加仅在远端板子上存在/运行的 TTS 模型（例如 117 上的 higgs-tts，111 本机未安装）
+    for model_id, rinfo in remote_meta.items():
+        if model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
+        kind = tts_model_kind(model_id)
+        item = {
+            "id": model_id,
+            "label": str(rinfo.get("label") or model_id),
+            "running": (model_id in running) or bool(rinfo.get("running")),
+            "voice_preset": True,
+            "language_preset": (kind != "higgs_tts"),
+            "sample_rate": 24000,
+            "kind": kind,
+            "remote_only": True,
+        }
         out.append(item)
     return out
 
@@ -356,7 +440,8 @@ def submit_queued(text: str, language: str = "auto",
                   play_to: str = PLAY_BOTH,
                   first_window_frames: int = 0,
                   cache_key: str = "",
-                  background: bool = False) -> dict:
+                  background: bool = False,
+                  model_id: str = "") -> dict:
     """把一句译文**排队**给 TTS 播（同传的唯一入口）。
 
     返回 ``{seq, queued, est_audio_sec, depth}``。
@@ -389,7 +474,8 @@ def submit_queued(text: str, language: str = "auto",
             tempo=tempo, src_end_ts=src_end_ts, src_start_ts=src_start_ts,
             src_start_sec=src_start_sec, stream_id=stream_id,
             play_to=play_to, first_window_frames=first_window_frames,
-            cache_key=cache_key, background=background)
+            cache_key=cache_key, background=background,
+            model_id=model_id)
     except TTSUnavailable:
         raise
     except RuntimeError as exc:
@@ -417,16 +503,18 @@ class _SynthJob:
     """``TtsSession.run_queued`` 需要的 job 载体（只要这几个属性）。"""
 
     __slots__ = ("text", "language", "ref_speaker", "volume",
-                 "tempo", "first_window_frames")
+                 "tempo", "first_window_frames", "model_id")
 
     def __init__(self, text: str, language: str,
-                 ref_speaker: str, volume: float, first_window_frames: int):
+                 ref_speaker: str, volume: float, first_window_frames: int,
+                 model_id: str = ""):
         self.text = text
         self.language = language
         self.ref_speaker = ref_speaker
         self.volume = volume
         self.tempo = 1.0
         self.first_window_frames = first_window_frames
+        self.model_id = model_id or ""
 
 
 def synthesize_pcm(text: str, language: str = "auto",
@@ -434,7 +522,8 @@ def synthesize_pcm(text: str, language: str = "auto",
                    first_window_frames: int = 0,
                    busy_wait_sec: float = 90.0,
                    stats: Optional[dict] = None,
-                   session=None) -> tuple:
+                   session=None,
+                   model_id: str = "") -> tuple:
     """合成一句话 ⇒ ``(pcm_float32_bytes, sample_rate)``。
 
     ⚠️ **不落盘、不播放** —— 配音导出要拿到 PCM **自己拼**成一条音轨。
@@ -475,7 +564,7 @@ def synthesize_pcm(text: str, language: str = "auto",
     import numpy as np
 
     job = _SynthJob(text, language, ref_speaker, volume,
-                    first_window_frames)
+                    first_window_frames, model_id=model_id or "")
     deadline = time.monotonic() + float(busy_wait_sec)
     _retries = 0
     _waited = 0.0

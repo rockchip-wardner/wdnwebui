@@ -336,10 +336,10 @@ class MultiAudioSession:
         if self._model_id:
             self._session = reg.get_session_for_model(
                 SoftwareCapability.AUDIO_CHAT, self._model_id,
-                include_remote=False)
+                include_remote=True)
         else:
             self._session = reg.get_session(SoftwareCapability.AUDIO_CHAT,
-                                            include_remote=False)
+                                            include_remote=True)
         return self._session
 
     def _infer(self, ch: _Channel, chunk: AudioChunk, gen: int) -> None:

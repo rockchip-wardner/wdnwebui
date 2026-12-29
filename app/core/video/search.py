@@ -363,6 +363,7 @@ class VideoSearchService:
         self._state: str = _STATE_IDLE
         self._error: str = ""
         self._source: str = ""
+        self._chosen_model_id: str = ""
         self._source_exists: Optional[bool] = None
         self._chunk_seconds: int = SLICE_MAX_FRAMES
         self._chunk_overlap_seconds: int = SLICE_OVERLAP_FRAMES
@@ -469,16 +470,15 @@ class VideoSearchService:
         self._broadcast({"type": "state", **self.snapshot()})
         return self.snapshot()
 
-    def start_extract(self) -> dict:
+    def start_extract(self, model_id: Optional[str] = None) -> dict:
         # 切片口径由 ``slicing.SLICE_MAX_FRAMES`` / ``SLICE_OVERLAP_FRAMES``
         # 固定（有效帧上限 / 重叠帧数），调用方不再传参。
-        # 预检：实例未启用时立即抛 RuntimeError，由 API 层转 503，
-        # 避免用户点"开始提取"后还要等 worker 探测元数据才报错。
-        # worker 里仍保留二次 _ensure_session 兜底（幂等）。
+        chosen = (model_id or "").strip() if isinstance(model_id, str) else ""
         LOG.info("video-retrieval: start_extract requested (max_frames=%d, "
-                 "overlap_frames=%d, source=%s)",
-                 SLICE_MAX_FRAMES, SLICE_OVERLAP_FRAMES, self._source)
-        self._ensure_session()
+                 "overlap_frames=%d, source=%s, model=%s)",
+                 SLICE_MAX_FRAMES, SLICE_OVERLAP_FRAMES, self._source, chosen or "auto")
+        self._chosen_model_id = chosen
+        self._ensure_session(chosen or None)
         with self._lock:
             if self._state == _STATE_EXTRACTING:
                 raise ValueError("已在提取中")
@@ -580,7 +580,8 @@ class VideoSearchService:
         return self.snapshot()
 
     def encode_query(self, text: str = "", image_path: str = "",
-                     check_image_quality: bool = True) -> np.ndarray:
+                     check_image_quality: bool = True,
+                     model_id: Optional[str] = None) -> np.ndarray:
         """把查询编码成归一化向量（图 / 文 / 图+文）。
 
         有图走 ``embed_video([img], prompt=text)`` —— 单帧就是图片
@@ -594,7 +595,7 @@ class VideoSearchService:
             raise ValueError("请至少填写检索问题或选择一张图片")
         if text and len(text) > 50:
             raise ValueError("检索问题不能超过 50 个字")
-        session = self._ensure_session()
+        session = self._ensure_session(model_id)
         lock = get_session_call_lock()
         with lock:
             if image_path:
@@ -682,7 +683,8 @@ class VideoSearchService:
 
     def query_batch(self, queries: list[dict], *,
                     check_image_quality: bool = True,
-                    min_results: int = 0) -> dict:
+                    min_results: int = 0,
+                    model_id: Optional[str] = None) -> dict:
         """Run one or more text/image queries against the current index.
 
         This is the unified source-video query path used by both single-group
@@ -734,7 +736,8 @@ class VideoSearchService:
                 out.append(item)
                 continue
             try:
-                qvec = self.encode_query(text, image_path, check_image_quality)
+                qvec = self.encode_query(text, image_path, check_image_quality,
+                                         model_id=model_id)
                 qvec = np.asarray(qvec, dtype=np.float32).reshape(-1)
                 qvec = qvec / (np.linalg.norm(qvec) + 1e-9)
                 hits, meta = _score_hits(
@@ -753,23 +756,17 @@ class VideoSearchService:
         return {"mode": "source", "source": source, "fps": fps,
                 "queries": out}
 
-    def _ensure_session(self):
-        """从 ComputeRegistry 拿 embedding session。未启用抛 RuntimeError。
-
-        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）——
-        ⇒ ``include_remote=False`` ⇒ 本机没有 embedding 模型就**报错**。
-
-        ⇒ **为什么这条特别重要**：embedding 算的是**视频帧** ⇒ 解析到
-        对端就等于把用户的画面送到别的板子上算（跨机还多一跳网络）。
-        ⇒ 报错文案会说清「本机没有；远端有，但按规则不用」
-        （见 ``registry._disabled_reason``）。
-
-        ⚠️ 视频内容检索这张卡**本机没有** embedding 模型（实测：只有
-        对端 ``qwen3-vl-embedding-2b``）⇒ 改成只许本机后，这张卡
-        **在本机不可用** ⇒ 要用就**在本机**装/启用 embedding 模型。
-        """
-        return get_registry().get_session(SoftwareCapability.VISION_EMBEDDING,
-                                           include_remote=False)
+    def _ensure_session(self, model_id: Optional[str] = None):
+        """从 ComputeRegistry 拿 embedding session（支持本机与用户选定的局域网远端板子）。"""
+        chosen = (model_id or "").strip() if isinstance(model_id, str) else ""
+        if not chosen:
+            chosen = self._chosen_model_id
+        reg = get_registry()
+        if chosen:
+            return reg.get_session_for_model(
+                SoftwareCapability.VISION_EMBEDDING, chosen, include_remote=True)
+        return reg.get_session(SoftwareCapability.VISION_EMBEDDING,
+                               include_remote=True)
 
     def clear_query(self) -> dict:
         """清空最近一次检索结果（query / hits），前端"清空"按钮调用。

@@ -138,6 +138,7 @@ class Job:
     work_dir: Path
     avatar_id: str = ""          # 本次作业用的形象 id
     avatar_name: str = ""        # 形象显示名
+    avatar_model_id: str = ""    # 指定形象渲染算力目标（target_id 或 ""）
     stride: float = 1.0          # 抽帧步长 = 源帧率/输出帧率（1.25 = 24 fps）
     expected_frames: int = 0     # 预计总帧数（渲染途中就能给前端用）
     state: str = "pending"        # pending / running / done / error / stopped
@@ -419,6 +420,18 @@ class DigitalHumanService:
             out["hint"] = "算力层还没起来"
             return out
         try:
+            running = reg.list_running_by_capability(COMPUTE_CAPABILITY)
+        except Exception:  # noqa: BLE001
+            running = []
+        if running:
+            first = running[0]
+            out["status"] = "running"
+            out["enabled"] = True
+            out["pid"] = int(first.get("pid") or 0)
+            out["npu_index"] = int(first.get("npu_index", -1))
+            out["error"] = ""
+            return out
+        try:
             services = reg.list_with_source()
         except Exception as exc:  # noqa: BLE001
             out["error"] = "{}: {}".format(type(exc).__name__, exc)
@@ -428,7 +441,7 @@ class DigitalHumanService:
             if svc.get("model_id") != COMPUTE_MODEL_ID:
                 continue
             if svc.get("_source") == "adopted":
-                continue          # 远端 peer：帧的 side-file 读不到
+                continue
             out["status"] = str(svc.get("status") or "")
             out["enabled"] = out["status"] == "running"
             out["pid"] = int(svc.get("pid") or 0)
@@ -442,19 +455,15 @@ class DigitalHumanService:
                            "—— 模型生命周期由算力层管")
         return out
 
-    def _session(self):
-        """拿算力实例的 RPC 会话（``LLMRPCSession``）。
-
-        拿不到 ⇒ 抛 ``RuntimeError``（"功能未启用: swcap_avatar_render"），
-        调用方把它翻译成给用户看的提示。
-
-        ⚠️⚠️ **只许本机**（2026-12-01 用户定案：**不用远端设备的服务**）
-        ⇒ 数字人渲染吃的是**用户的画面/形象** ⇒ 不发给对端板子。
-        ⇒ 本机没启这个模型就**报错**（文案会说清「去算力页启用」）。
-        """
+    def _session(self, model_id: Optional[str] = None):
+        """拿算力实例的 RPC 会话（支持本机与用户选定的局域网远端板子）。"""
         from app.core.compute.registry import get_registry
-        return get_registry().get_session(COMPUTE_CAPABILITY,
-                                           include_remote=False)
+        reg = get_registry()
+        chosen = (model_id or "").strip() if isinstance(model_id, str) else ""
+        if chosen:
+            return reg.get_session_for_model(
+                COMPUTE_CAPABILITY, chosen, include_remote=True)
+        return reg.get_session(COMPUTE_CAPABILITY, include_remote=True)
 
     # ------------------------------------------------------------------ #
     # 状态
@@ -549,7 +558,8 @@ class DigitalHumanService:
         return job
 
     def start(self, audio_path: Path, avatar_id: Optional[str] = None,
-              stride: Optional[float] = None) -> Job:
+              stride: Optional[float] = None,
+              avatar_model_id: Optional[str] = None) -> Job:
         """起一个作业（后台线程跑），立刻返回。
 
         ``avatar_id`` 指定用哪个形象；不给就用默认形象。
@@ -563,6 +573,7 @@ class DigitalHumanService:
         work_dir.mkdir(parents=True, exist_ok=True)
         job = Job(id=job_id, audio_path=Path(audio_path), work_dir=work_dir,
                   avatar_id=resolved_id, avatar_name=resolved_id,
+                  avatar_model_id=(avatar_model_id or "").strip(),
                   stride=max(1.0, float(stride or self.render_stride)))
         # 画面帧率 = 源帧率 ÷ 抽帧步长。
         #
@@ -631,21 +642,10 @@ class DigitalHumanService:
     def start_text(self, text: str, avatar_id: Optional[str] = None,
                    stride: Optional[float] = None, *, language: str = "auto",
                    volume: float = 0.1,
-                   ref_speaker: str = "") -> Job:
-        """起一个**流式**作业：后端驱动 TTS，语音一段段出来、一段段渲染。
-
-        为什么不让前端「先合成完再提交」
-        ==============================
-        那样必须等**整段** TTS 合成完才能开始渲染 ⇒ 「40 多秒后才开始播」。
-        TTS 是 1:1 实时（合成 35 秒音频就要 35 秒），所以「合成完再渲染」
-        天然多等一个音频时长。
-
-        改成后端驱动后：TTS 每吐一块 PCM 就攒够一段送渲染 ⇒ 第一段渲完就能
-        开播（实测 ~5 秒）。而且**合成和渲染跑在两块 NPU 上**（TTS 在 EP
-        协卡、渲染在板载 NPU）⇒ 真正并行，不是排队。
-
-        ⚠️ 必须在 **event loop 里**调用（内部要 ``create_task``）。
-        """
+                   ref_speaker: str = "",
+                   avatar_model_id: str = "",
+                   tts_model_id: str = "") -> Job:
+        """起一个**流式**作业：后端驱动 TTS，语音一段段出来、一段段渲染。"""
         from app.core.audio import tts_bridge
 
         text = (text or "").strip()
@@ -659,7 +659,9 @@ class DigitalHumanService:
         step = max(1.0, float(stride or STREAM_STRIDE))
         job = Job(id=job_id, audio_path=work_dir / "speech.wav",
                   work_dir=work_dir, avatar_id=avatar_dir.name,
-                  avatar_name=avatar_dir.name, stride=step, streaming=True)
+                  avatar_name=avatar_dir.name,
+                  avatar_model_id=(avatar_model_id or "").strip(),
+                  stride=step, streaming=True)
         job.fps = max(1, int(round(FPS / max(1.0, step))))
         # 开播门槛：攒够 STREAM_START_BUFFER_SEC 秒的画面再播（段边界的缓冲
         # 才够，画面才追得上声音）。
@@ -670,15 +672,17 @@ class DigitalHumanService:
             self._current = job_id
         self._stop_flag.clear()
 
-        req = tts_bridge.TTSRequest(
+        req_kwargs = dict(
             text=text,
             language=language or "auto",
             ref_speaker=ref_speaker or "",
             volume=max(0.0, min(1.0, float(volume))),
-            # SDK 那边静默（不往板子喇叭出声）—— PCM 走订阅流给数字人自己用。
             play_to=tts_bridge.PLAY_BROWSER,
             output=str(job.audio_path),
         )
+        if tts_model_id and tts_model_id.strip():
+            req_kwargs["model_id"] = tts_model_id.strip()
+        req = tts_bridge.TTSRequest(**req_kwargs)
         loop = asyncio.get_running_loop()
         job.task = loop.create_task(self._stream_run(job, req))
         return job
@@ -923,7 +927,7 @@ class DigitalHumanService:
     def _render_segment(self, job: Job, pcm: bytes, rate: int, channels: int,
                         frame_offset: int, is_last: bool) -> dict:
         """渲一段（阻塞 RPC，跑在线程池里，不占事件循环）。"""
-        sess = self._session()
+        sess = self._session(job.avatar_model_id)
         frames_dir = job.work_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
         LOG.debug("digital_human: 渲一段 %d 字节 / %d 采样 @%d Hz"
@@ -1058,7 +1062,7 @@ class DigitalHumanService:
             # 已完成的帧。首帧因此不用等整段渲完。
             job.step = "render"
             t0 = time.time()
-            sess = self._session()
+            sess = self._session(job.avatar_model_id)
             frames_dir = job.work_dir / "frames"
             frames_dir.mkdir(parents=True, exist_ok=True)
 

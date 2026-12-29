@@ -459,8 +459,7 @@ function renderSystemMonitor(data) {
   }
   wRaw.textContent = JSON.stringify(w, null, 2);
 
-  // SIMPLE 在网设备 — peer 列表直接拉主进程 Hub;组播不通时设
-  // WDNDDS_INITIAL_PEERS 走单播 fallback。
+  // 局域网集群在网设备（wdn-cluster UDP+HTTPS；保留 SIMPLE 兼容分支）
   const dc = data.discovery || {};
   const dBadge = document.getElementById("discovery-badge");
   const dMsgEl = document.getElementById("discovery-message");
@@ -469,9 +468,20 @@ function renderSystemMonitor(data) {
   const dRaw   = document.getElementById("discovery-raw");
 
   const peerCount = dc.peer_count || 0;
+  const isCluster = dc.protocol === "wdn-cluster";
   dBadge.classList.remove("ok", "warn", "err");
   dMsgEl.classList.add("hidden");
-  if (dc.protocol === "SIMPLE" && dc.own_guid) {
+  if (isCluster && dc.own_guid) {
+    dBadge.textContent = `wdn-cluster · ${peerCount} 台在网设备`;
+    dBadge.classList.add("ok");
+    if (peerCount === 0) {
+      dMsgEl.classList.remove("hidden");
+      const ip = (dc.cluster_static_peers || dc.wdndds_initial_peers || []).join(", ") || "<未设置>";
+      dMsgEl.textContent =
+        `局域网组播 ${dc.multicast_group} 上尚未发现其他 Wardner 设备 —— ` +
+        `若 LAN 阻断 UDP 组播与广播，可设环境变量 WDN_CLUSTER_PEERS="${ip}" 后重启 web 服务。`;
+    }
+  } else if (dc.protocol === "SIMPLE" && dc.own_guid) {
     dBadge.textContent = `SIMPLE · ${peerCount} 个 peer`;
     dBadge.classList.add("ok");
     if (peerCount === 0) {
@@ -482,17 +492,26 @@ function renderSystemMonitor(data) {
         `若 LAN 组播被防火墙 / AP 隔离阻断，可在本机设环境变量 ` +
         `WDNDDS_INITIAL_PEERS="${ip}" 后重启 web 服务，走单播 fallback。`;
     }
-  } else if (dc.protocol === "SIMPLE") {
-    dBadge.textContent = "Hub 未就绪";
+  } else if (dc.protocol === "SIMPLE" || isCluster) {
+    dBadge.textContent = "发现服务未就绪";
     dBadge.classList.add("warn");
     dMsgEl.classList.remove("hidden");
-    dMsgEl.textContent = dc.reason || "ComputeRegistry Hub 未启动";
+    dMsgEl.textContent = dc.reason || "集群发现服务未启动";
   } else {
     dBadge.textContent = dc.protocol || "未知";
     dBadge.classList.add("warn");
   }
 
-  const baseRows = [
+  const baseRows = isCluster ? [
+    ["协议",          dc.protocol || "--"],
+    ["组播/广播地址", dc.multicast_group || "--"],
+    ["本机节点 ID",   dc.own_guid || "--"],
+    ["本机设备名 / IP", `${dc.device_name || "--"} (${dc.local_ip || "--"})`],
+    ["本机状态版本",  dc.state_rev ?? "--"],
+    ["在网设备数",    peerCount],
+    ["WDN_CLUSTER_PEERS",
+      (dc.cluster_static_peers || []).join(", ") || "<未设置>"],
+  ] : [
     ["协议",         dc.protocol || "--"],
     ["组播地址",     dc.multicast_group || "--"],
     ["本机 GUID",    dc.own_guid ? dc.own_guid.slice(0, 24) + "…" : "--"],
@@ -517,7 +536,7 @@ function renderSystemMonitor(data) {
     tr.className = "daemon-empty";
     const td = document.createElement("td");
     td.colSpan = 4;
-    td.textContent = peerCount === 0 ? "暂无 peer" : "加载中…";
+    td.textContent = peerCount === 0 ? "暂无在网设备" : "加载中…";
     tr.appendChild(td);
     dPeersBody.appendChild(tr);
   } else {
@@ -529,10 +548,15 @@ function renderSystemMonitor(data) {
       tdG.title = p.guid || "";
       const tdN = document.createElement("td");
       tdN.className = "daemon-val";
-      tdN.textContent = p.name || "(未命名)";
+      if (isCluster) {
+        const runStr = `${p.running_count || 0} 运行 / ${p.card_count || 0} 卡`;
+        tdN.textContent = `${p.name || "(未命名)"} (${runStr})`;
+      } else {
+        tdN.textContent = p.name || "(未命名)";
+      }
       const tdI = document.createElement("td");
       tdI.className = "daemon-val";
-      tdI.textContent = p.ip || "--";
+      tdI.textContent = (p.ip && p.port) ? `${p.ip}:${p.port}` : (p.ip || "--");
       const tdT = document.createElement("td");
       tdT.className = "daemon-val";
       tdT.textContent = p.discovered_at
@@ -1897,6 +1921,12 @@ const ComputeConfigPage = {
   _loading: false,
   _selectedTarget: {},  // {model_id: [npu_index, ...]} —— 用户勾选的卡（可多张）
   _pendingModels: new Set(),  // 在飞的启停请求（model_id）—— 防连点
+  _peerSelectedTarget: {},    // {"<node_id>::<model_id>": ["0:0", ...]}
+  _peerLastRunningSlots: {},  // {"<node_id>::<model_id>": "0:0,1:0"} —— 远端实际槽位变更检测
+  _peerPendingActions: new Set(),
+  _peerStartingActions: new Set(),
+  _peerCollapsed: new Set(),
+  _renderedPeerCard: {},      // {"<node_id>::<model_id>": {card, sig}}
   // 「已装 N/M」角标的数据源：/api/compute/model-repos 的清单（和下载弹框
   // 同一个口径）。30s 刷新一次 —— 不能 1Hz 拉，那个端点要扫本地模型目录。
   _repoInv: null,
@@ -2516,41 +2546,30 @@ const ComputeConfigPage = {
     await this.load();
   },
 
-  // ---------- 两栏 compute service 卡片 (v0.7) ----------
-  // 数据源：``/api/compute`` snapshot.services —— 后端从
-  // ``list_with_source`` 拼出来，按 source 分组：
+  // ---------- 两栏 compute service 卡片 (v0.7 + wdn-cluster) ----------
   //   * 本机算力栏（平铺）：spawned / adopted_local / unavailable
-  //     - spawned        ：本机 Popen 起的 worker（持有 proc 句柄）
-  //     - adopted_local  ：uvicorn reload 留下的孤儿 worker（同 hostname，
-  //                         registry 没 Popen 句柄但能 RPC 触达）
-  //     - unavailable    ：``MODEL_PRESETS`` 里声明但本机 + LAN 都没回应
-  //                         —— 仍是**本机** model，UI 显示在本地栏并提供
-  //                         「启用」按钮让用户 spawn 新进程
-  //   * 网络算力栏（按 ``(device_name, peer_ip)`` 分组，每设备一框）：
-  //     - adopted        ：LAN 上另一台机子的 worker 提供的 service
-  // 下栏卡片只读（peer 不可操作）。
+  //   * 网络算力栏（按在线远端设备分组，每设备一框，无论是否启模型均显示）：
+  //     数据源为 ``snapshot.peers``（wdn-cluster 实时同步），每框内渲染该
+  //     远端板已安装的全部模型，支持远程选卡启停 / 重启 / 全部关闭。
   _renderServices() {
     const localRoot = document.getElementById("cc-local-cards");
     const peerRoot  = document.getElementById("cc-peer-cards");
     if (!localRoot || !peerRoot) return;
-    // v0.8: 不再 innerHTML="" 清空！会让 `<select>` 失焦 dropdown 关。
-    // 改成 patch 算法：每个 model 一个 card 节点，按需 add/replace/remove，
-    // 数据不变直接复用旧节点。
     const snap = this._snapshot || {};
+    this._renderLocalServices(snap, localRoot);
+    this._renderClusterPeers(snap, peerRoot);
+  },
+
+  _renderLocalServices(snap, localRoot) {
     const cards = snap.cards || [];
-    const rawServices = snap.services || [];
+    const rawServices = (snap.services || []).filter(s => s._source !== "adopted");
 
-    // v0.8.1: 不再过滤 adopted peer —— 用户需要看到对端算力存在与否,
-    // 即使 not_loaded / error 也显示 (peer 不可操作,但 visibility 重要
-    // ——「在网设备」有 peer,「网络算力」看不到会让人困惑)。
-    const services = rawServices;
-
-    if (!services.length) {
-      // 空列表现在的含义变了：worker manifest 随模型文件夹一起分发，
-      // 所以「一张卡都没有」= **本板一个模型都没装**（而不是「manifest
-      // 没声明」）。文案要说清楚下一步做什么。
-      // 复用同一个空态节点 —— 原来每次 tick 新建一个并 append，
-      // DOM 会无限增长（本板一个模型都没装时，1Hz × N 个空 div）。
+    if (!rawServices.length) {
+      // 清掉残留本地卡片
+      for (const prev of Object.values(this._renderedCard || {})) {
+        try { if (prev && prev.card) prev.card.remove(); } catch (_e) {}
+      }
+      this._renderedCard = {};
       const empty = this._emptyNode
         || (this._emptyNode = document.createElement("div"));
       empty.className = "cc-services-empty";
@@ -2560,323 +2579,1220 @@ const ComputeConfigPage = {
         + (snap.models_root || "（见基础配置的模型路径）")
         + "</code>）后点「刷新模型」，或点下方「模型下载」卡片直接拉取。";
       if (empty.parentNode !== localRoot) localRoot.appendChild(empty);
-      // 本板一个模型都没装时，**「模型下载」卡片是唯一的安装入口** ——
-      // 所以这条分支也必须把它渲染出来。
       this._appendDownloadCard(localRoot);
       return;
     }
-    // 有模型了 —— 空态节点摘掉
     if (this._emptyNode && this._emptyNode.parentNode) {
       this._emptyNode.remove();
     }
 
-    // 按 snapshot.preset_order 排序（= manifest 的 display_order 升序），
-    // 保证 UI 默认视觉顺序稳定。同 model 可以出现多条（例如 adopted 一条
-    // + unavailable 一条），dedup 用 (model_id, _source) 复合 key 让两张
-    // 卡都进 ordered。preset_order 里没有的 model 排到末尾（display_order
-    // 缺失兜底 9999），不会因为 manifest 刚加就静默消失。
-    const orderOf = (mid) => {
-      const i = (snap.preset_order || []).indexOf(mid);
-      return i === -1 ? 9999 : i;
-    };
     const ordered = [];
     const seen = new Set();
     const seenKey = (s) => `${s.model_id}__${s._source || ""}`;
-    // 卡号**不进** key：同一个模型同时跑在卡 0 / 卡 1 时，两条 service
-    // 必须折叠成同一张模型卡片（用户视角是一个模型、一组「运行在」
-    // 勾选），而不是并排两张卡。同理，勾选状态以整个模型为单位。
     for (const id of (snap.preset_order || [])) {
-      for (const s of services.filter(x => x.model_id === id)) {
+      for (const s of rawServices.filter(x => x.model_id === id)) {
         const k = seenKey(s);
         if (!seen.has(k)) { ordered.push(s); seen.add(k); }
       }
     }
-    for (const s of services) {
+    for (const s of rawServices) {
       const k = seenKey(s);
       if (!seen.has(k)) { ordered.push(s); seen.add(k); }
     }
 
-    // v0.8: 1Hz tick 时整张卡片重建会让 `<select>` 失去焦点
-    // （浏览器原生气泡收起，用户还没选 NPU 就关闭）。
-    // 修复：保留上次 render 的 card 节点缓存（this._renderedCard），
-    // 数据完全没变则复用 —— select / toggle 焦点保留。
     const prevCard = this._renderedCard || {};
     const newCard = {};
-    const newOrder = [];   // [{model_id, container: localRoot|<frame grid>}]
+    const newOrder = [];
 
-    // ---------- peer 设备框 ----------
-    // 只 adopted 进网络栏，按 (device_name, peer_ip) 分组；组内按
-    // preset_order 排序保证视觉一致。unavailable 是本机 preset
-    // model，进本地栏（见 _renderServices 顶部 docstring）。
-    const peerFrameOrder = [];          // [{key, name, ip, services: [...]}]
-    const peerFrameByKey = new Map();
     for (const s of ordered) {
-      if (s._source === "adopted") {
-        const name = (s._peer_name || "").trim() || "远端";
-        const ip = (s._peer_ip || "").trim();
-        const key = `${name}@${ip}`;
-        if (!peerFrameByKey.has(key)) {
-          const group = { key, name, ip, services: [] };
-          peerFrameByKey.set(key, group);
-          peerFrameOrder.push(group);
+      const meta = this._buildCardMeta(s, snap);
+      const k = seenKey(s);
+      const prev = prevCard[k];
+      if (prev && prev.card && prev.card.parentNode && prev.card._h) {
+        this._updateLocalCardState(prev.card, s, meta, cards);
+        if (prev.card.parentNode !== localRoot) {
+          prev.card.remove();
+          localRoot.appendChild(prev.card);
         }
-        peerFrameByKey.get(key).services.push(s);
-      }
-    }
-    // 组内按 preset_order（manifest display_order）排序
-    for (const g of peerFrameOrder) {
-      g.services.sort((a, b) => {
-        const aPos = orderOf(a.model_id);
-        const bPos = orderOf(b.model_id);
-        if (aPos !== bPos) return aPos - bPos;
-        return a.model_id.localeCompare(b.model_id);
-      });
-    }
-    const prevPeerFrame = this._renderedPeerFrame || {};
-    const newPeerFrame = {};
-
-    // ---------- peer frame 渲染 / patch（**先于** 卡片创建）----------
-    // 历史 bug：之前这段在卡片创建 loop 之后，导致
-    // ``newPeerFrame[frameKey]?.grid`` 在卡片需要解析 targetContainer 时
-    // 还是 ``undefined``，所有 peer / unavailable 卡片被 fallback 放到
-    // ``peerRoot`` 里，frame 的 grid 一直是空的 —— peer 名单微微抖动
-    // （member 增减）frame 就会被重建，整个块看上去"没一下"。
-    // 修：先把 frame DOM 建好，卡片创建时直接拿到 grid。
-    for (const group of peerFrameOrder) {
-      const prev = prevPeerFrame[group.key];
-      // frame signature 只看成员 identity（model_id 顺序）+ title
-      // 字段。同 key 成员集合 + 顺序一致 → 复用 frame。
-      const memberSig = group.services.map(x => x.model_id).join("|");
-      const frameSig = `${group.name}|${group.ip}|${memberSig}`;
-      if (prev && prev.frameSig === frameSig && prev.frame.parentNode === peerRoot) {
-        newPeerFrame[group.key] = prev;
+        newCard[k] = prev;
+        newOrder.push({model_id: s.model_id, container: localRoot, card: prev.card});
         continue;
       }
-      // 重建 frame：把旧 frame 从 DOM 移除（如果残留）
-      if (prev && prev.frame && prev.frame.parentNode) {
-        prev.frame.parentNode.removeChild(prev.frame);
-      }
-      const frame = document.createElement("section");
-      frame.className = "cc-device-frame";
-      frame.dataset.deviceKey = group.key;
-
-      const head = document.createElement("header");
-      head.className = "cc-device-head";
-      const title = document.createElement("h3");
-      title.className = "cc-device-title";
-      title.textContent = group.ip
-        ? `${group.name}@${group.ip}`
-        : group.name;
-      head.appendChild(title);
-      frame.appendChild(head);
-
-      const grid = document.createElement("div");
-      grid.className = "cc-device-cards";
-      frame.appendChild(grid);
-
-      newPeerFrame[group.key] = { frame, grid, frameSig };
-    }
-
-    for (const s of ordered) {
-      // meta 全部来自后端：service 条目自带 label / capability_types /
-      // memory_estimate_mb / description / available_targets（registry 从
-      // workers/<id>.json 透出），estimated_init_seconds 走 snapshot 的
-      // estimated_init_seconds_per_model。没有前端副本可 fallback。
-      const meta = {
-        label:                s.label || s.model_id,
-        capability_types:     s.capability_types || [],
-        memory_estimate_mb:   s.memory_estimate_mb || 0,
-        estimated_init_seconds:
-          (snap.estimated_init_seconds_per_model || {})[s.model_id]
-          || snap.default_estimated_init_seconds
-          || 30,
-        // 恒为空：manifest 不声明子模型，历史上也没有任何数据源填过它。
-        // 渲染端 (_makeLocalCard) 仍读这个字段，故保留。
-        submodels:            [],
-        description:          s.description || "",
-        // ⚠️ **不能写成** `Number(s.requires_cards || 1)` —— 数字人 LiteAvatar
-        // 的 ``requires_cards: 0``（不占 EP 协卡）是合法声明，被 `|| 1` 吞成
-        // 1 就会把它当成「要占一张协卡」，设备清单整个画错。
-        requires_cards:       numOrDefault(s.requires_cards, 1),
-        // ⭐ **同一张卡上能跑几份** —— 2 ⇒ 每张卡两个复选框
-        // （「RK182x #0」/「RK182x #0 (2)」），用户可以按显存勾选。
-        // ⚠️ 必须从 service 条目抄过来：模型卡片的 meta 是**逐字段**拼的
-        // （不是整个 supported_models 丢过来），漏了它前端会兜底成 1
-        // —— 症状是「manifest 写了 2，页面上还是每卡一个复选框」。
-        max_replicas_per_card: Number(s.max_replicas_per_card || 1),
-        // ⭐ 设备拓扑要求（EP 协卡 + 本机 NPU）。requires_cards 只数 EP
-        //    协卡；Qwen-Image-2.1 这类模型还要占住第三个 NPU 设备（本机
-        //    3588 的 NPU 或第三张 1828）—— 那个设备不在算力卡列表里。
-        requires_devices:     numOrDefault(s.requires_devices, 1),
-        card_requirements:    s.card_requirements || null,
-        available_targets:    s.available_targets || ["182x"],
-      };
-      const isLocal = s._source !== "adopted";
-
-      // 计算关键字段 hash；任一变化 → 重建 card。
-      const sig = [
-        s._source,
-        s.status,
-        s.npu_index,
-        (s.npu_indices || []).join(","),
-        // ⚠️ 这两项也要 0-安全：``requires_cards`` 在 0（不占协卡）和 1
-        // 之间切换时**必须**触发卡片重建 —— sig 里被 `|| 1` 抹平的话，
-        // 「本机 NPU only」和「占一张协卡」会共用同一个 sig ⇒ 复选框数量
-        // 停在旧值（要么只剩空提示，要么多出协卡复选框）。
-        numOrDefault(s.requires_cards, 1),
-        numOrDefault(s.requires_devices, 1),
-        // 「每卡几份」进 sig —— manifest 改了它，复选框数量要跟着变，
-        // 而 sig 没变的话卡片会被复用、复选框数量停留在旧值。
-        s.max_replicas_per_card || 1,
-        // 设备拓扑判定结果会变（插了第三张卡 / 装了 rknn2-runtime /
-        // 模型包文件变了）⇒ 进 sig，让卡片重建并刷新阻断状态。
-        (s.card_requirements && s.card_requirements.ok) ? "devok" : "devno",
-        s.pid,
-        s.error || "",
-        s.label,
-        meta.description,
-        meta.available_targets.join(","),
-        cards.map(c => c.npu_index).join(","),
-        // v0.8 patch: 把用户的 NPU 选取也放进 sig —— 不然 checkbox change
-        // 后 _selectedTarget 更新了，但 sig 没变 → 节点复用 → toggle.disabled
-        // 还是旧值（needsTarget && !targetPicked）。sig 包含 _selectedTarget
-        // 后切勾选会触发重建，toggle 立即变可用。
-        this._selectedSlots(s.model_id).join(",") || "_",
-        // 同模型可能同时占多张卡，一并进 sig（禁用全部 / 启一张都会变）。
-        this._modelNpus(s.model_id).join(","),
-      ].join("|");
-      const prev = prevCard[seenKey(s)];
-      let targetContainer;
-      if (isLocal) {
-        targetContainer = localRoot;
-      } else {
-        // adopted — 容器是 peer frame 的 grid。frame 已先创建好
-        // （见上方帧循环），保证引用有效。
-        const name = (s._peer_name || "").trim() || "远端";
-        const ip = (s._peer_ip || "").trim();
-        const frameKey = `${name}@${ip}`;
-        targetContainer = newPeerFrame[frameKey]?.grid || peerRoot;
-      }
-
       if (prev && prev.card && prev.card.parentNode) {
-        // v0.10: 复用旧 card + 原地 update（不 remove / 不重建）。
-        // 即使 sig 变化也只调 _updateLocalCardState 刷新节点属性 /
-        // class / text —— 卡片始终在 DOM 里，"点启动后卡片消失了一
-        // 下"的视觉抖动彻底消失。radio fieldset 是唯一会结构变化
-        // 的部分，update 内部按 lastRadioSig 检测后 replaceWith。
-        if (isLocal && prev.card._h) {
-          this._updateLocalCardState(prev.card, s, meta, cards);
-        } else {
-          // adopted peer card，或者 prev 是 peer card 现在要变 local
-          // （_h 不存在）—— 这些 case 涉及 card 类型切换，结构差别
-          // 太大不能 in-place update。重建代价小（peer card 简单 /
-          // local card 切换是罕见的 transition），保留旧的 remove +
-          // recreate 路径。SIG 不变的 hot path 不会进这里。
-          prev.card.parentNode.removeChild(prev.card);
-          prev.card = isLocal
-            ? this._makeLocalCard(s.model_id, meta, s, cards)
-            : this._makePeerCard(s.model_id, meta, s);
-          prev.sig = sig;
-          prev.isLocal = isLocal;
-          newCard[seenKey(s)] = prev;
-          newOrder.push({model_id: s.model_id, container: targetContainer, card: prev.card});
-          continue;
-        }
-        prev.sig = sig;
-        prev.isLocal = isLocal;
-        // 容器错了才 detach + appendChild；ordering 交由末尾 newOrder
-        // loop 用 insertBefore 完成 —— 不要在这里做 reorder，否则 omni
-        // （preset_order 末位）在循环中途会被推到位置 0，浏览器若
-        // 中途 commit 就会先看到 omni 再看到真正点击的目标。
-        if (prev.card.parentNode !== targetContainer) {
-          if (prev.card.parentNode) prev.card.remove();
-          targetContainer.appendChild(prev.card);
-        }
-        newCard[seenKey(s)] = prev;
-        newOrder.push({model_id: s.model_id, container: targetContainer, card: prev.card});
-        continue;
+        prev.card.parentNode.removeChild(prev.card);
       }
-
-      // 首次渲染（prev.card 不在 DOM 里）—— 调 _makeLocalCard 创建，
-      // 内部 _updateLocalCardState 写入初始状态。
-      const card = isLocal
-        ? this._makeLocalCard(s.model_id, meta, s, cards)
-        : this._makePeerCard(s.model_id, meta, s);
-      newCard[seenKey(s)] = { card, sig, isLocal };
-      newOrder.push({model_id: s.model_id, container: targetContainer, card});
+      const card = this._makeLocalCard(s.model_id, meta, s, cards);
+      newCard[k] = { card, isLocal: true };
+      newOrder.push({model_id: s.model_id, container: localRoot, card});
     }
 
-    // ---------- peer frame 渲染 / patch（已上移到卡片 loop 之前）----------
-
-    // 按 peerFrameOrder 把 frame append 到 peerRoot（保留旧 frame
-    // 节点，整体 move 顺序以贴合最新顺序）。
-    for (const group of peerFrameOrder) {
-      const f = newPeerFrame[group.key];
-      if (!f) continue;
-      // 找到目标位置（上一个 frame 之后）以保证视觉顺序
-      const idx = peerFrameOrder.indexOf(group);
-      const after = idx > 0 ? newPeerFrame[peerFrameOrder[idx - 1].key]?.frame : null;
-      const desiredParent = peerRoot;
-      const desiredNext = after ? after.nextSibling : null;
-      if (f.frame.parentNode !== desiredParent) {
-        desiredParent.insertBefore(f.frame, desiredNext);
-      } else if (f.frame !== desiredNext) {
-        desiredParent.insertBefore(f.frame, desiredNext);
-      }
-    }
-
-    this._renderedPeerFrame = newPeerFrame;
-    // 清理掉已不在 peerFrameOrder 里的旧 frame
-    for (const [key, prev] of Object.entries(prevPeerFrame)) {
-      if (!(key in newPeerFrame)) {
-        try { prev.frame.remove(); } catch (_e) {}
-      }
-    }
-
-    // 「模型下载」卡片：固定排在**本地栏最后一张模型卡片之后**。
-    // 必须**在下面那段排序之前**把它塞进 newOrder —— 排序循环消费完
-    // newOrder 才跑，事后 push 等于没插进 DOM（卡片永远不出现）。
     this._appendDownloadCard(localRoot, newOrder);
 
-    // 按 ordered 顺序把卡片放到对应 container 的正确位置（不 detach
-    // 已存在的）。insertBefore + nextSibling 比较：已在正确位置则不动
-    // （focus / select dropdown 保留），否则只移动一次。
-    //
-    // **必须按 container 分组 + 反向迭代**：
-    //   * 跨 container 调用 insertBefore 真实 DOM 会抛 NotFoundError，
-    //     render 抛错后 _renderedCard 不更新、cleanup 不跑，下一 tick
-    //     又创建新卡片 —— 本地算力条目无限累积（peer 与本地共存即触发）。
-    //   * 反向迭代保证后继链不被打乱。
-    const byContainer = new Map();
-    for (const item of newOrder) {
-      if (!byContainer.has(item.container)) byContainer.set(item.container, []);
-      byContainer.get(item.container).push(item);
-    }
-    for (const [container, items] of byContainer) {
-      for (let i = items.length - 1; i >= 0; i--) {
-        const item = items[i];
-        const desiredNext = i + 1 < items.length ? items[i + 1].card : null;
-        if (item.card.parentNode !== container) {
-          container.insertBefore(item.card, desiredNext);
-        } else if (item.card.nextSibling !== desiredNext) {
-          container.insertBefore(item.card, desiredNext);
-        }
+    for (let i = newOrder.length - 1; i >= 0; i--) {
+      const item = newOrder[i];
+      const desiredNext = i + 1 < newOrder.length ? newOrder[i + 1].card : null;
+      if (item.card.parentNode !== localRoot) {
+        localRoot.insertBefore(item.card, desiredNext);
+      } else if (item.card.nextSibling !== desiredNext) {
+        localRoot.insertBefore(item.card, desiredNext);
       }
     }
 
     this._renderedCard = newCard;
-    // 清理掉已不再 services 列表里的旧 card
     for (const [mid, prev] of Object.entries(prevCard)) {
       if (!(mid in newCard)) {
         try { prev.card.remove(); } catch (_e) {}
       }
     }
+  },
 
-    // v0.9: 没有任何 peer 设备框时显示引导文案，否则隐藏
+  _buildCardMeta(s, sourceSnap) {
+    const estMap = (sourceSnap && sourceSnap.estimated_init_seconds_per_model) || {};
+    const defEst = (sourceSnap && sourceSnap.default_estimated_init_seconds) || 30;
+    return {
+      label:                  s.label || s.model_id,
+      capability_types:       s.capability_types || [],
+      memory_estimate_mb:     s.memory_estimate_mb || 0,
+      estimated_init_seconds: estMap[s.model_id] || defEst,
+      submodels:              [],
+      description:            s.description || "",
+      requires_cards:         numOrDefault(s.requires_cards, 1),
+      max_replicas_per_card:  Number(s.max_replicas_per_card || 1),
+      requires_devices:       numOrDefault(s.requires_devices, 1),
+      card_requirements:      s.card_requirements || null,
+      available_targets:      s.available_targets || ["182x"],
+    };
+  },
+
+  // 网络算力栏（wdn-cluster）
+  _renderClusterPeers(snap, peerRoot) {
+    const peers = Array.isArray(snap.peers) ? snap.peers : [];
+    const prevFrames = this._renderedPeerFrame || {};
+    const newFrames = {};
+    const prevPeerCards = this._renderedPeerCard || {};
+    const newPeerCards = {};
+
+    for (const peer of peers) {
+      const nodeId = peer.node_id;
+      if (!nodeId) continue;
+
+      let frameEntry = prevFrames[nodeId];
+      if (!frameEntry || !frameEntry.frame) {
+        frameEntry = this._makePeerDeviceFrame(peer);
+      }
+      // 折叠该远端板的 services（同 model_id 多卡/多副本折叠成一张卡，按 preset_order 排）
+      const peerSvcs = this._collapsePeerServices(peer);
+      this._updatePeerDeviceFrame(frameEntry, peer, peerSvcs);
+      newFrames[nodeId] = frameEntry;
+
+      const grid = frameEntry.grid;
+      const orderedCards = [];
+
+      for (const s of peerSvcs) {
+        const cardKey = `${nodeId}::${s.model_id}`;
+        const meta = this._buildCardMeta(s, peer);
+        let entry = prevPeerCards[cardKey];
+        if (entry && entry.card && entry.card._h) {
+          this._updateRemoteModelCardState(entry.card, peer, s, meta);
+        } else {
+          if (entry && entry.card && entry.card.parentNode) {
+            entry.card.parentNode.removeChild(entry.card);
+          }
+          const card = this._makeRemoteModelCard(peer, s.model_id, meta, s);
+          entry = { card };
+        }
+        newPeerCards[cardKey] = entry;
+        orderedCards.push(entry.card);
+      }
+
+      // 反向 insertBefore 原地保序（不 detach 已有节点，避免失焦）
+      for (let i = orderedCards.length - 1; i >= 0; i--) {
+        const card = orderedCards[i];
+        const desiredNext = i + 1 < orderedCards.length ? orderedCards[i + 1] : null;
+        if (card.parentNode !== grid) {
+          grid.insertBefore(card, desiredNext);
+        } else if (card.nextSibling !== desiredNext) {
+          grid.insertBefore(card, desiredNext);
+        }
+      }
+
+      // 远端板空态提示（未完成首次同步 / 0 个已装模型）
+      if (!peer.synced) {
+        frameEntry.emptyEl.textContent = peer.sync_error
+          ? `正在同步设备算力信息…（${peer.sync_error}）`
+          : "设备在线，正在同步算力信息…";
+        frameEntry.emptyEl.style.display = "";
+      } else if (orderedCards.length === 0) {
+        frameEntry.emptyEl.textContent = "该设备在线，但尚未安装任何模型。";
+        frameEntry.emptyEl.style.display = "";
+      } else {
+        frameEntry.emptyEl.style.display = "none";
+      }
+    }
+
+    // 清理已下线设备的旧卡片
+    for (const [k, prev] of Object.entries(prevPeerCards)) {
+      if (!(k in newPeerCards)) {
+        try { if (prev && prev.card) prev.card.remove(); } catch (_e) {}
+      }
+    }
+    this._renderedPeerCard = newPeerCards;
+
+    // 按 peers 顺序把 frame 挂到 peerRoot
+    for (let i = 0; i < peers.length; i++) {
+      const f = newFrames[peers[i].node_id];
+      if (!f) continue;
+      const prevFrame = i > 0 ? newFrames[peers[i - 1].node_id]?.frame : null;
+      const desiredNext = prevFrame ? prevFrame.nextSibling : peerRoot.firstChild;
+      if (f.frame.parentNode !== peerRoot) {
+        if (prevFrame && prevFrame.parentNode === peerRoot) {
+          peerRoot.insertBefore(f.frame, prevFrame.nextSibling);
+        } else {
+          peerRoot.appendChild(f.frame);
+        }
+      } else if (prevFrame && f.frame.previousSibling !== prevFrame) {
+        peerRoot.insertBefore(f.frame, prevFrame.nextSibling);
+      } else if (i === 0 && f.frame !== desiredNext && desiredNext && desiredNext.id !== "cc-peer-empty") {
+        peerRoot.insertBefore(f.frame, desiredNext);
+      }
+    }
+
+    // 移除已下线设备的 frame
+    for (const [nid, prev] of Object.entries(prevFrames)) {
+      if (!(nid in newFrames)) {
+        try { if (prev && prev.frame) prev.frame.remove(); } catch (_e) {}
+      }
+    }
+    this._renderedPeerFrame = newFrames;
+
     const peerEmpty = document.getElementById("cc-peer-empty");
     if (peerEmpty) {
-      const hasFrames = peerFrameOrder.length > 0;
-      peerEmpty.classList.toggle("hidden", hasFrames);
+      peerEmpty.classList.toggle("hidden", peers.length > 0);
+    }
+  },
+
+  _collapsePeerServices(peer) {
+    const raw = (peer && Array.isArray(peer.services)) ? peer.services : [];
+    const order = (peer && Array.isArray(peer.preset_order)) ? peer.preset_order : [];
+    // 同 model_id 可能多卡运行：挑状态优先级最高的一条作为主状态代表
+    const statusRank = { running: 0, loading: 1, error: 2, missing_model_dir: 3, not_loaded: 4, unavailable: 5 };
+    const byModel = new Map();
+    for (const s of raw) {
+      if (!s || !s.model_id) continue;
+      const cur = byModel.get(s.model_id);
+      if (!cur) {
+        byModel.set(s.model_id, s);
+      } else {
+        const rNew = statusRank[s.status] ?? 9;
+        const rCur = statusRank[cur.status] ?? 9;
+        if (rNew < rCur) byModel.set(s.model_id, s);
+      }
+    }
+    const out = [];
+    const used = new Set();
+    for (const id of order) {
+      if (byModel.has(id)) {
+        out.push(byModel.get(id));
+        used.add(id);
+      }
+    }
+    for (const [id, s] of byModel.entries()) {
+      if (!used.has(id)) out.push(s);
+    }
+    return out;
+  },
+
+  _makePeerDeviceFrame(peer) {
+    const nodeId = peer.node_id;
+    const frame = document.createElement("section");
+    frame.className = "cc-device-frame";
+    frame.dataset.nodeId = nodeId;
+
+    const head = document.createElement("header");
+    head.className = "cc-device-head";
+
+    const dot = document.createElement("span");
+    dot.className = "cc-device-dot";
+    head.appendChild(dot);
+
+    const title = document.createElement("h3");
+    title.className = "cc-device-title";
+    head.appendChild(title);
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "cc-device-meta";
+    head.appendChild(metaEl);
+
+    const actions = document.createElement("div");
+    actions.className = "cc-device-actions";
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "cc-device-btn";
+    refreshBtn.textContent = "刷新模型";
+    refreshBtn.title = "重新扫描该远端板的模型目录并刷新状态";
+    refreshBtn.addEventListener("click", () => this._refreshPeerModels(nodeId));
+    actions.appendChild(refreshBtn);
+
+    const stopAllBtn = document.createElement("button");
+    stopAllBtn.type = "button";
+    stopAllBtn.className = "cc-device-btn cc-device-btn-danger";
+    stopAllBtn.textContent = "全部关闭";
+    stopAllBtn.title = "卸载并关闭该远端板上的全部运行中模型，释放 NPU 显存";
+    stopAllBtn.addEventListener("click", () => this._stopAllPeer(nodeId));
+    actions.appendChild(stopAllBtn);
+
+    const collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.className = "cc-device-btn";
+    collapseBtn.addEventListener("click", () => {
+      if (this._peerCollapsed.has(nodeId)) {
+        this._peerCollapsed.delete(nodeId);
+      } else {
+        this._peerCollapsed.add(nodeId);
+      }
+      const collapsed = this._peerCollapsed.has(nodeId);
+      frame.classList.toggle("is-collapsed", collapsed);
+      const curPeer = this._findPeerInSnapshot(nodeId) || peer;
+      const curSvcs = this._collapsePeerServices(curPeer);
+      const activeCnt = curSvcs.filter(s => this._isPeerServiceActive(curPeer, s)).length;
+      const hasActive = activeCnt > 0;
+      frame.classList.toggle("has-active-cards", hasActive);
+      this._syncPeerCollapseButton(collapseBtn, collapsed, hasActive, curSvcs.length, activeCnt);
+    });
+    actions.appendChild(collapseBtn);
+
+    head.appendChild(actions);
+    frame.appendChild(head);
+
+    const telemBar = document.createElement("div");
+    telemBar.className = "cc-device-telemetry";
+    frame.appendChild(telemBar);
+
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "cc-device-empty";
+    emptyEl.style.display = "none";
+    frame.appendChild(emptyEl);
+
+    const grid = document.createElement("div");
+    grid.className = "cc-device-cards";
+    frame.appendChild(grid);
+
+    return {
+      frame, dot, title, metaEl, refreshBtn, stopAllBtn, collapseBtn,
+      telemBar, emptyEl, grid, lastTelemSig: "",
+    };
+  },
+
+  _isPeerServiceActive(peer, svc) {
+    if (!svc) return false;
+    const st = svc.status || "";
+    const tr = svc.transition || "";
+    if (st === "running" || st === "loading" || st === "queued" || tr === "loading") {
+      return true;
+    }
+    const nodeId = peer && peer.node_id;
+    if (nodeId && svc.model_id && this._peerStartingActions
+        && this._peerStartingActions.has(`${nodeId}::${svc.model_id}`)) {
+      return true;
+    }
+    return false;
+  },
+
+  _syncPeerCollapseButton(collapseBtn, collapsed, hasActiveCards, modelCount, activeCardCount) {
+    if (!collapseBtn) return;
+    if (collapsed) {
+      collapseBtn.textContent = hasActiveCards ? "展开全部 ▸" : "展开 ▸";
+      collapseBtn.title = hasActiveCards
+        ? `展开该设备的全部 ${modelCount} 个模型（当前保持显示 ${activeCardCount} 个启动中/运行中模型）`
+        : "展开该设备的模型列表";
+    } else {
+      collapseBtn.textContent = "收起 ▾";
+      collapseBtn.title = hasActiveCards
+        ? "收起未启用的模型卡片（保留正在启动和已启动的模型）"
+        : "收起该设备卡片";
+    }
+  },
+
+  _updatePeerDeviceFrame(entry, peer, peerSvcs) {
+    const nodeId = peer.node_id;
+    const label = peer.ip ? `${peer.device_name}@${peer.ip}` : (peer.device_name || nodeId);
+    entry.title.textContent = label;
+    entry.title.title = `节点 ${nodeId} · 主机 ${peer.hostname || "--"} · rev=${peer.state_rev ?? 0}`;
+    entry.dot.classList.toggle("is-syncing", !peer.synced || !peer.last_sync_ok);
+    entry.dot.title = peer.synced && peer.last_sync_ok
+      ? `在线 · 已实时同步 (rev=${peer.state_rev ?? 0})`
+      : (peer.sync_error ? `同步异常: ${peer.sync_error}` : "同步中…");
+
+    const collapsedSvcs = Array.isArray(peerSvcs) ? peerSvcs : this._collapsePeerServices(peer);
+    const modelCount = collapsedSvcs.length;
+    const activeCardCount = collapsedSvcs.filter(s => this._isPeerServiceActive(peer, s)).length;
+    const hasActiveCards = activeCardCount > 0;
+    const activeInsts = (peer.instances || []).length;
+    const statusParts = [`${peer.card_count || 0} 张算力卡`];
+    if (peer.running_count) statusParts.push(`${peer.running_count} 运行中`);
+    if (peer.loading_count) statusParts.push(`${peer.loading_count} 加载中`);
+    if (peer.error_count)   statusParts.push(`${peer.error_count} 异常`);
+    if (!peer.running_count && !peer.loading_count && !peer.error_count) {
+      statusParts.push("空闲");
+    }
+    statusParts.push(`共 ${modelCount} 模型`);
+    entry.metaEl.textContent = statusParts.join(" · ");
+
+    const stopKey = `${nodeId}::__stop_all__`;
+    const stoppingAll = this._peerPendingActions.has(stopKey);
+    const peerRunningSvcs = collapsedSvcs.filter(s => s.status === "running" || s.status === "loading");
+    const peerIdleRunningCount = peerRunningSvcs.filter(
+      s => !Array.isArray(s.consumers) || s.consumers.length === 0
+    ).length;
+    const allRunningOccupied = peerRunningSvcs.length > 0 && peerIdleRunningCount === 0;
+    entry.stopAllBtn.disabled = stoppingAll
+      || (activeInsts === 0 && !peer.running_count && !peer.loading_count)
+      || allRunningOccupied;
+    entry.stopAllBtn.textContent = stoppingAll ? "关闭中…" : "全部关闭";
+    entry.stopAllBtn.title = allRunningOccupied
+      ? "该远端设备上所有运行中模型均正被应用使用，不允许远程关闭"
+      : (peerRunningSvcs.length > peerIdleRunningCount
+          ? "仅关闭该远端板上的空闲模型（正被应用占用的模型会自动跳过）"
+          : "卸载并关闭该远端板上的全部运行中模型，释放 NPU 显存");
+
+    const refKey = `${nodeId}::__refresh__`;
+    entry.refreshBtn.disabled = this._peerPendingActions.has(refKey);
+
+    const collapsed = this._peerCollapsed.has(nodeId);
+    entry.frame.classList.toggle("is-collapsed", collapsed);
+    entry.frame.classList.toggle("has-active-cards", hasActiveCards);
+    this._syncPeerCollapseButton(
+      entry.collapseBtn, collapsed, hasActiveCards, modelCount, activeCardCount
+    );
+
+    // 远端板显存 / 内存摘要条
+    const telem = peer.telemetry || {};
+    const npuDevs = (telem.npu && telem.npu.devices) || [];
+    const mem = telem.memory || null;
+    const peerCards = this._sortNpuCards(this._peerModelCards(peer));
+    const npuByBus = new Map(npuDevs.filter(d => d && d.bus_id).map(d => [d.bus_id, d]));
+    const npuByIdx = new Map(npuDevs.filter(d => d && d.index != null).map(d => [d.index, d]));
+
+    const pills = [];
+    if (mem && mem.used_mb != null && mem.total_mb) {
+      const pct = mem.percent != null ? mem.percent : (mem.used_mb / mem.total_mb) * 100;
+      pills.push({
+        text: `RK3588: ${fmtBytes(mem.used_mb)} / ${fmtBytes(mem.total_mb)} (${fmtNum(pct, 0)}%)`,
+        cls: pct >= 90 ? "is-crit" : (pct >= 75 ? "is-warn" : ""),
+      });
+    }
+    for (const c of peerCards) {
+      const dev = npuByBus.get(c.device_id) || npuByIdx.get(c.npu_index);
+      if (dev && dev.mem_used_mb != null && dev.mem_total_mb) {
+        const pct = (dev.mem_used_mb / dev.mem_total_mb) * 100;
+        const tempStr = dev.temp_c != null ? ` · ${dev.temp_c.toFixed(0)}°C` : "";
+        pills.push({
+          text: `RK182x #${c.npu_index}: ${fmtBytes(dev.mem_used_mb)} / ${fmtBytes(dev.mem_total_mb)}${tempStr}`,
+          cls: pct >= 90 ? "is-crit" : (pct >= 70 ? "is-warn" : ""),
+        });
+      } else {
+        pills.push({
+          text: `RK182x #${c.npu_index}${c.device_id ? " (" + c.device_id + ")" : ""}`,
+          cls: "",
+        });
+      }
+    }
+    const telemSig = pills.map(p => `${p.text}|${p.cls}`).join(";;");
+    if (entry.lastTelemSig !== telemSig) {
+      entry.telemBar.innerHTML = "";
+      for (const p of pills) {
+        const span = document.createElement("span");
+        span.className = "cc-device-telem-pill" + (p.cls ? " " + p.cls : "");
+        span.textContent = p.text;
+        entry.telemBar.appendChild(span);
+      }
+      entry.lastTelemSig = telemSig;
+    }
+  },
+
+  _findPeerInSnapshot(nodeId) {
+    const peers = (this._snapshot && this._snapshot.peers) || [];
+    return peers.find(p => p.node_id === nodeId) || null;
+  },
+
+  _findPeerSvc(peer, modelId) {
+    if (!peer) return null;
+    const collapsed = this._collapsePeerServices(peer);
+    return collapsed.find(s => s.model_id === modelId) || null;
+  },
+
+  _peerModelCards(peer) {
+    const cards = (peer && peer.cards) || [];
+    const mc = peer && peer.model_cards;
+    if (!Array.isArray(mc)) return cards;
+    const keep = new Set(mc);
+    return cards.filter(c => keep.has(c.npu_index));
+  },
+
+  _peerModelSlots(peer, modelId) {
+    const out = [];
+    for (const s of (peer && peer.services) || []) {
+      if (s.model_id !== modelId) continue;
+      if (s.status !== "running" && s.status !== "loading") continue;
+      if (Array.isArray(s.npu_indices) && s.npu_indices.length) {
+        for (const n of s.npu_indices) {
+          if (Number.isInteger(n) && n >= 0) out.push(this._slotKey(n, s.replica || 0));
+        }
+      } else if (Number.isInteger(s.npu_index) && s.npu_index >= 0) {
+        out.push(this._slotKey(s.npu_index, s.replica || 0));
+      } else if (s.npu_index === LOCAL_NPU_INDEX) {
+        out.push(this._slotKey(LOCAL_NPU_INDEX, 0));
+      }
+    }
+    return [...new Set(out)].sort();
+  },
+
+  _peerSelectedSlots(nodeId, modelId) {
+    const raw = this._peerSelectedTarget[`${nodeId}::${modelId}`];
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(k => typeof k === "string" && k.indexOf(":") >= 0);
+  },
+
+  _peerSelectedTargets(nodeId, modelId) {
+    const cards = [];
+    for (const key of this._peerSelectedSlots(nodeId, modelId)) {
+      const [n] = this._parseSlot(key);
+      if (n >= 0 && !cards.includes(n)) cards.push(n);
+    }
+    return cards;
+  },
+
+  _peerHasTargetPicked(peer, modelId, svc) {
+    if (svc && svc.npu_index >= 0) return true;
+    if (this._peerModelSlots(peer, modelId).length) return true;
+    if (this._isLocalOnlyModel(null, svc)) return true;
+    return this._peerSelectedTargets(peer.node_id, modelId).length > 0;
+  },
+
+  _makeRemoteModelCard(peer, modelId, meta, svc) {
+    const nodeId = peer.node_id;
+    const card = document.createElement("article");
+    card.className = "cc-service-card cc-service-card-remote";
+    card.dataset.nodeId = nodeId;
+    card.dataset.model = modelId;
+
+    const head = document.createElement("header");
+    head.className = "cc-service-head";
+    card.appendChild(head);
+
+    const titleEl = document.createElement("h3");
+    titleEl.className = "cc-service-title";
+    head.appendChild(titleEl);
+
+    const pidEl = document.createElement("span");
+    pidEl.className = "cc-pid";
+    pidEl.style.display = "none";
+    head.appendChild(pidEl);
+
+    const headActions = document.createElement("div");
+    headActions.className = "cc-head-actions";
+    head.appendChild(headActions);
+
+    const clearErrBtn = document.createElement("button");
+    clearErrBtn.type = "button";
+    clearErrBtn.className = "cc-btn-clear-err";
+    clearErrBtn.textContent = "清除错误";
+    clearErrBtn.style.display = "none";
+    clearErrBtn.addEventListener("click", () => this._clearPeerErrors(nodeId, modelId));
+    headActions.appendChild(clearErrBtn);
+
+    const restartBtn = document.createElement("button");
+    restartBtn.type = "button";
+    restartBtn.className = "cc-btn cc-btn-restart";
+    restartBtn.textContent = "重启服务";
+    restartBtn.addEventListener("click", () => {
+      const curPeer = this._findPeerInSnapshot(nodeId) || peer;
+      const pName = curPeer.device_name || curPeer.ip || nodeId;
+      if (confirm(`确认重启远端设备 ${pName} 上的 ${meta.label}？`)) {
+        this._restartPeerInstance(nodeId, modelId);
+      }
+    });
+    headActions.appendChild(restartBtn);
+
+    const toggle = document.createElement("label");
+    toggle.className = "cc-toggle";
+    const toggleInput = document.createElement("input");
+    toggleInput.type = "checkbox";
+    toggleInput.addEventListener("change", () => {
+      if (toggleInput.disabled) return;
+      const curPeer = this._findPeerInSnapshot(nodeId) || peer;
+      const curSvc = this._findPeerSvc(curPeer, modelId) || svc;
+      const curMeta = curSvc ? this._buildCardMeta(curSvc, curPeer) : meta;
+      const curCards = (curPeer && curPeer.cards) || [];
+      const pName = curPeer.device_name || curPeer.ip || nodeId;
+      if (toggleInput.checked) {
+        const targets = this._peerSelectedSlots(nodeId, modelId);
+        const localOnly = this._isLocalOnlyModel(curMeta, curSvc);
+        const finalTargets = (targets && targets.length)
+          ? targets
+          : (localOnly
+              ? [this._slotKey(LOCAL_NPU_INDEX, 0)]
+              : [this._slotKey(
+                  (curSvc && curSvc.npu_index >= 0)
+                    ? curSvc.npu_index
+                    : this._defaultTargetNpu(this._peerModelCards(curPeer)),
+                  (curSvc && curSvc.replica) || 0,
+                )]);
+        this._enablePeerInstance(nodeId, finalTargets, modelId);
+      } else {
+        if (confirm(`确认禁用远端设备 ${pName} 上的 ${curMeta.label}？将卸载模型并关闭远端 worker 进程。`)) {
+          this._disablePeerInstance(nodeId, modelId);
+        } else {
+          toggleInput.checked = true;
+        }
+      }
+    });
+    const toggleTrack = document.createElement("span");
+    toggleTrack.className = "cc-toggle-track";
+    const toggleThumb = document.createElement("span");
+    toggleThumb.className = "cc-toggle-thumb";
+    toggleTrack.appendChild(toggleThumb);
+    toggle.appendChild(toggleInput);
+    toggle.appendChild(toggleTrack);
+    headActions.appendChild(toggle);
+
+    const body = document.createElement("div");
+    body.className = "cc-service-body";
+    card.appendChild(body);
+
+    const capsEl = document.createElement("div");
+    capsEl.className = "cc-service-caps";
+    body.appendChild(capsEl);
+
+    const missingDirEl = document.createElement("div");
+    missingDirEl.className = "cc-missing-dir";
+    missingDirEl.style.display = "none";
+    body.appendChild(missingDirEl);
+
+    const deviceReqEl = document.createElement("div");
+    deviceReqEl.className = "cc-device-req";
+    deviceReqEl.style.display = "none";
+    body.appendChild(deviceReqEl);
+
+    const radioFieldsetEl = document.createElement("fieldset");
+    radioFieldsetEl.className = "cc-target-pick";
+    body.appendChild(radioFieldsetEl);
+
+    const usageEl = this._makeUsageBox();
+    body.appendChild(usageEl);
+
+    const countdownEl = document.createElement("div");
+    countdownEl.className = "cc-load-countdown";
+    countdownEl.style.display = "none";
+    body.appendChild(countdownEl);
+
+    const errorEl = document.createElement("pre");
+    errorEl.className = "cc-service-error-pre";
+    errorEl.style.display = "none";
+    body.appendChild(errorEl);
+
+    card._h = {
+      titleEl, pidEl, clearErrBtn, restartBtn, toggle, toggleInput,
+      body, capsEl, missingDirEl, deviceReqEl, radioFieldsetEl,
+      usageEl, countdownEl, errorEl, lastRadioSig: null, lastUsageSig: "",
+    };
+
+    this._updateRemoteModelCardState(card, peer, svc, meta);
+    return card;
+  },
+
+  _updateRemoteModelCardState(card, peer, svc, meta) {
+    const h = card._h;
+    if (!h) return;
+    const nodeId = peer.node_id;
+    const modelId = svc.model_id;
+    const selKey = `${nodeId}::${modelId}`;
+    const cards = this._peerModelCards(peer);
+    const state = svc.status || "unavailable";
+    const isOn = state === "running" || state === "loading";
+    const isLoad = state === "loading";
+    const isErr = state === "error";
+    const isMissingDir = state === "missing_model_dir";
+    const isUnavail = svc._source === "unavailable" || state === "unavailable";
+    const localOnly = this._isLocalOnlyModel(meta, svc);
+    const noCards = (!cards || cards.length === 0) && !localOnly;
+    const trans = svc.transition || "";
+    const isPendingAction = this._peerPendingActions.has(selKey);
+    const isStartingAction = !!(this._peerStartingActions && this._peerStartingActions.has(selKey));
+    const isLoading = isLoad || state === "queued" || trans === "loading" || isStartingAction;
+
+    const requiresCards = Number(
+      (meta && meta.requires_cards !== undefined && meta.requires_cards !== null)
+        ? meta.requires_cards
+        : (svc && svc.requires_cards !== undefined && svc.requires_cards !== null)
+          ? svc.requires_cards : 1
+    );
+    const modelCardCount = cards.length;
+    const insufficientCards = requiresCards > 1 && modelCardCount < requiresCards;
+    const devReq = (svc && svc.card_requirements) || (meta && meta.card_requirements) || null;
+    const deviceBlocked = !!(devReq && devReq.ok === false);
+    const devTotal = Number((devReq && devReq.total_devices) || (meta && meta.requires_devices) || 1);
+
+    // 当远端该模型的实际运行槽位发生变化时，同步勾选状态以反映最新现实；
+    // 否则保留用户在前端的勾选操作。
+    const runningSlots = this._peerModelSlots(peer, modelId);
+    const runningSig = runningSlots.join(",");
+    if (this._peerLastRunningSlots[selKey] !== runningSig) {
+      this._peerLastRunningSlots[selKey] = runningSig;
+      if (runningSlots.length) {
+        this._peerSelectedTarget[selKey] = runningSlots.slice();
+      }
+    }
+
+    card.dataset.source = svc._source || "unavailable";
+    card.classList.toggle("is-running", state === "running");
+    card.classList.toggle("is-loading", isLoading);
+    card.classList.toggle("is-pending", isLoad || isPendingAction);
+    card.classList.toggle("has-error", isErr);
+
+    h.titleEl.textContent = meta.label;
+
+    if (svc.pid && !isUnavail) {
+      h.pidEl.textContent = `PID ${svc.pid}`;
+      h.pidEl.title = `远端 worker PID ${svc.pid}`;
+      h.pidEl.style.display = "";
+    } else {
+      h.pidEl.style.display = "none";
+    }
+
+    h.clearErrBtn.style.display = isErr ? "" : "none";
+    h.clearErrBtn.disabled = isPendingAction;
+
+    const consumers = Array.isArray(svc.consumers) ? svc.consumers : [];
+    const occupiedRemote = isOn && consumers.length > 0;
+    const isOff = state === "not_loaded" || state === "missing_model_dir" || isUnavail;
+    h.restartBtn.style.display = isOff ? "none" : "";
+    h.restartBtn.disabled = isLoad || isPendingAction || trans === "stopping" || occupiedRemote;
+    h.restartBtn.title = occupiedRemote
+      ? "该远端模型正被应用占用，不允许通过远端重启"
+      : "重启远端模型 worker";
+
+    // 先更新「运行在」复选框（首次渲染会初始化默认槽位），再计算 toggle 可用态，
+    // 避免首帧 toggle 出现 1 秒的误禁用窗口。
+    const radioSig = [
+      cards.map(c => `${c.npu_index}:${c.device_id || ""}`).join(","),
+      (meta.available_targets || []).join(","),
+      meta.max_replicas_per_card || 1,
+      runningSig,
+      this._peerSelectedSlots(nodeId, modelId).join(","),
+      ((meta.card_requirements && meta.card_requirements.selected) || {}).id || "",
+    ].join("|");
+    if (h.lastRadioSig !== radioSig) {
+      const newFs = this._makeRemoteTargetFieldset(peer, modelId, meta, svc);
+      h.radioFieldsetEl.replaceWith(newFs);
+      h.radioFieldsetEl = newFs;
+      h.lastRadioSig = radioSig;
+    }
+
+    h.toggle.classList.toggle("is-on", isOn);
+    h.toggle.classList.toggle("is-load", isLoad);
+    h.toggle.classList.toggle("is-err", isErr);
+    h.toggle.classList.toggle("is-disabled", noCards || insufficientCards || deviceBlocked || occupiedRemote);
+    h.toggle.classList.toggle("is-locked-inuse", occupiedRemote);
+
+    const targetPicked = this._peerHasTargetPicked(peer, modelId, svc);
+    const needsTarget = !isOn && !isErr && !isMissingDir && !localOnly;
+    const toggleBlocked = noCards
+      || insufficientCards
+      || deviceBlocked
+      || isLoad
+      || isErr
+      || isPendingAction
+      || !!trans
+      || occupiedRemote
+      || (needsTarget && !targetPicked);
+
+    h.toggleInput.checked = isOn;
+    h.toggleInput.disabled = toggleBlocked;
+    const pName = peer.device_name || peer.ip || nodeId;
+    h.toggleInput.setAttribute("aria-label", `${pName} · ${meta.label}：${isOn ? "已启用" : "未启用"}，点击切换`);
+
+    if (isPendingAction) {
+      h.toggle.title = "请求执行中…";
+    } else if (occupiedRemote) {
+      const brief = consumers.map(c => `${c.device_name || c.peer_ip || c.node_id}·${c.app_title || c.app_id}`).join("、");
+      h.toggle.title = `该远端模型正被使用（${brief}），不允许通过远端关闭`;
+    } else if (trans === "stopping") {
+      h.toggle.title = "远端正在关闭中，已锁定";
+    } else if (deviceBlocked) {
+      h.toggle.title = `远端硬件不满足设备要求（需要 ${devTotal} 个 NPU）：${(devReq && devReq.reason) || "缺设备"}`;
+    } else if (insufficientCards) {
+      h.toggle.title = `需要 ${requiresCards} 张算力卡（该设备只有 ${modelCardCount} 张）`;
+    } else if (noCards) {
+      h.toggle.title = "该远端设备无可用 NPU 卡";
+    } else if (isLoad) {
+      h.toggle.title = "远端加载中，已锁定";
+    } else if (isErr) {
+      h.toggle.title = "远端启动失败，请点「清除错误」后重试";
+    } else if (needsTarget && !targetPicked) {
+      h.toggle.title = "请先选择运行 NPU";
+    } else {
+      h.toggle.title = isOn
+        ? `远端运行中，点击禁用 ${pName} 上的 ${meta.label}`
+        : `点击在 ${pName} 上启用 ${meta.label}`;
+    }
+
+    h.capsEl.innerHTML = "";
+    if (meta.capability_types && meta.capability_types.length) {
+      h.capsEl.style.display = "";
+      for (const cap of meta.capability_types) {
+        const c = document.createElement("span");
+        c.className = "cc-service-cap";
+        c.textContent = cap;
+        h.capsEl.appendChild(c);
+      }
+    } else {
+      h.capsEl.style.display = "none";
+    }
+
+    if (isMissingDir) {
+      h.missingDirEl.innerHTML = "";
+      const l = document.createElement("span");
+      l.className = "cc-missing-dir-label";
+      l.textContent = "⚠ 远端模型目录不存在";
+      h.missingDirEl.appendChild(l);
+      const p = document.createElement("code");
+      p.className = "cc-missing-dir-path";
+      p.textContent = svc.model_dir || "(未知路径)";
+      h.missingDirEl.appendChild(p);
+      h.missingDirEl.style.display = "";
+    } else {
+      h.missingDirEl.style.display = "none";
+    }
+
+    h.deviceReqEl.innerHTML = "";
+    const devShow = !!(devReq && devTotal > 1 && (!devReq.ok || devReq.unverified));
+    if (devShow) {
+      const headEl = document.createElement("span");
+      headEl.className = "cc-device-req-label";
+      headEl.textContent = `需要 ${devTotal} 个 NPU 设备`;
+      h.deviceReqEl.appendChild(headEl);
+      const noteEl = document.createElement("span");
+      noteEl.className = devReq.unverified ? "cc-device-req-layout" : "cc-device-req-bad";
+      noteEl.textContent = (devReq.unverified ? devReq.note : devReq.reason) || "远端硬件不满足";
+      h.deviceReqEl.appendChild(noteEl);
+      h.deviceReqEl.classList.toggle("is-blocked", !devReq.ok);
+      h.deviceReqEl.style.display = "";
+    } else {
+      h.deviceReqEl.style.display = "none";
+    }
+
+    this._updateUsageBox(h, svc, state === "running", true);
+
+    if (isLoad) {
+      const est = meta.estimated_init_seconds || 30;
+      const elapsed = svc.started_at ? Math.max(0, Date.now() / 1000 - svc.started_at) : 0;
+      const rem = Math.max(0, Math.round(est - elapsed));
+      h.countdownEl.textContent = `远端初始化中… 约 ${rem}s`;
+      h.countdownEl.style.display = "";
+    } else {
+      h.countdownEl.style.display = "none";
+    }
+
+    if (isErr && svc.error) {
+      h.errorEl.textContent = svc.error;
+      h.errorEl.style.display = "";
+    } else {
+      h.errorEl.style.display = "none";
+    }
+  },
+
+  _makeRemoteTargetFieldset(peer, modelId, meta, inst) {
+    const nodeId = peer.node_id;
+    const selKey = `${nodeId}::${modelId}`;
+    const fs = document.createElement("fieldset");
+    fs.className = "cc-target-pick";
+    const legend = document.createElement("legend");
+    legend.textContent = "运行在";
+    fs.appendChild(legend);
+
+    const opts = document.createElement("div");
+    opts.className = "cc-target-options";
+
+    const MAX_RK182X_OPTIONS = CC_MAX_RK182X_CARDS;
+    const sorted = this._sortNpuCards(this._peerModelCards(peer));
+    const sortedIndices = sorted.map(c => c.npu_index);
+    const requiresCards = Number(
+      (meta && meta.requires_cards !== undefined && meta.requires_cards !== null)
+        ? meta.requires_cards
+        : (inst && inst.requires_cards !== undefined && inst.requires_cards !== null)
+          ? inst.requires_cards : 1
+    );
+    const localOnly = this._isLocalOnlyModel(meta, inst);
+    const supported = new Set(
+      (meta.available_targets && meta.available_targets.length)
+        ? meta.available_targets
+        : (inst && inst.available_targets && inst.available_targets.length)
+          ? inst.available_targets : ["182x"]
+    );
+
+    if (requiresCards > 1 && sortedIndices.length < requiresCards) {
+      this._peerSelectedTarget[selKey] = [];
+      const ph = document.createElement("span");
+      ph.className = "cc-mem-empty";
+      ph.style.fontSize = "12px";
+      ph.textContent = sortedIndices.length > 0
+        ? `需要 ${requiresCards} 张算力卡（该设备 ${sortedIndices.length} 张），无法启用`
+        : "该设备未检测到 NPU 卡";
+      opts.appendChild(ph);
+      fs.appendChild(opts);
+      return fs;
+    }
+
+    let defaults;
+    if (requiresCards > 1) {
+      defaults = new Set(
+        sortedIndices.slice(0, requiresCards).map(idx => this._slotKey(idx, 0))
+      );
+    } else if (localOnly) {
+      defaults = new Set([this._slotKey(LOCAL_NPU_INDEX, 0)]);
+    } else {
+      const hasUserPick = Object.prototype.hasOwnProperty.call(
+        this._peerSelectedTarget, selKey
+      );
+      defaults = new Set(this._peerSelectedSlots(nodeId, modelId));
+      if (!hasUserPick && defaults.size === 0) {
+        const running = this._peerModelSlots(peer, modelId);
+        if (running.length) defaults = new Set(running);
+      }
+      if (!hasUserPick && defaults.size === 0 && inst && inst.npu_index >= 0) {
+        defaults.add(this._slotKey(inst.npu_index, inst.replica || 0));
+      }
+      if (!hasUserPick && defaults.size === 0 && inst
+          && Number.isInteger(inst._default_npu_index)
+          && inst._default_npu_index >= 0) {
+        defaults.add(this._slotKey(inst._default_npu_index, 0));
+      }
+      if (!hasUserPick && defaults.size === 0) {
+        for (const idx of sortedIndices) {
+          if (supported.has("182x")) {
+            defaults.add(this._slotKey(idx, 0));
+            break;
+          }
+        }
+      }
+    }
+    for (const key of Array.from(defaults)) {
+      const [n] = this._parseSlot(key);
+      if (n === LOCAL_NPU_INDEX) continue;
+      if (!sortedIndices.includes(n)) defaults.delete(key);
+    }
+    this._peerSelectedTarget[selKey] = Array.from(defaults);
+
+    let rendered = 0;
+    let drewAny = false;
+    const maxReplicas = Math.max(1, Number(
+      (meta && meta.max_replicas_per_card)
+      || (inst && inst.max_replicas_per_card) || 1
+    ));
+
+    const renderOpt = (npuIndex, title, sub, supportedFlag, replica, locked) => {
+      if (supportedFlag === false) return;
+      const isLocked = locked === true;
+      const slot = this._slotKey(npuIndex, replica);
+      const label = document.createElement("label");
+      label.className = "cc-target-opt";
+      if (Number(replica || 0) > 0) label.classList.add("cc-target-opt-bracket");
+      if (isLocked) label.classList.add("cc-target-opt-locked");
+      label.title = sub || "";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = slot;
+      input.className = "cc-target-radio";
+      if (isLocked) {
+        input.checked = true;
+        input.disabled = true;
+      } else {
+        if (defaults.has(slot)) input.checked = true;
+        if (requiresCards > 1) {
+          input.disabled = true;
+          label.classList.add("cc-target-opt-locked");
+        }
+      }
+      if (!isLocked) {
+        input.addEventListener("change", () => {
+          if (requiresCards > 1) return;
+          const cur = new Set(this._peerSelectedSlots(nodeId, modelId));
+          if (input.checked) cur.add(slot); else cur.delete(slot);
+          this._peerSelectedTarget[selKey] = Array.from(cur);
+          // 立即刷新 toggle 启用态，不等下一次 1Hz tick
+          const cardEntry = (this._renderedPeerCard || {})[selKey];
+          const curPeer = this._findPeerInSnapshot(nodeId) || peer;
+          const curSvc = this._findPeerSvc(curPeer, modelId) || inst;
+          if (cardEntry && cardEntry.card && curSvc) {
+            this._updateRemoteModelCardState(
+              cardEntry.card, curPeer, curSvc, this._buildCardMeta(curSvc, curPeer)
+            );
+          }
+        });
+      }
+      label.appendChild(input);
+      const txt = document.createElement("span");
+      txt.textContent = title;
+      label.appendChild(txt);
+      opts.appendChild(label);
+      drewAny = true;
+      if (!isLocked) rendered += 1;
+    };
+
+    const devReq = (meta && meta.card_requirements) || null;
+    const sel = (devReq && devReq.selected) || null;
+    const localNpu = localOnly ? 0 : Number((sel && sel.local_npu) || 0);
+    if (localOnly || localNpu > 0) {
+      renderOpt(
+        LOCAL_NPU_INDEX,
+        "RK3588",
+        (sel && sel.local_label) || "远端板载 RK3588 内置 NPU",
+        true, 0, true,
+      );
+    }
+
+    for (const card of sorted) {
+      if (rendered >= MAX_RK182X_OPTIONS * maxReplicas) break;
+      if (requiresCards > 1 && rendered >= requiresCards) break;
+      const idx = card.npu_index;
+      for (let rep = 0; rep < maxReplicas; rep++) {
+        if (requiresCards > 1 && rep > 0) break;
+        const title = rep === 0
+          ? `RK182x #${idx}-${rep + 1}`
+          : `#${idx}-${rep + 1}`;
+        renderOpt(idx, title, card.device_id || `npu #${idx}`, supported.has("182x"), rep, false);
+      }
+    }
+    if (!drewAny) {
+      const ph = document.createElement("span");
+      ph.className = "cc-mem-empty";
+      ph.style.fontSize = "12px";
+      ph.textContent = "该设备未检测到 NPU 卡";
+      opts.appendChild(ph);
+    }
+    fs.appendChild(opts);
+    return fs;
+  },
+
+  async _peerComputeAction(nodeId, keySuffix, path, method, body, actionLabel) {
+    const pKey = `${nodeId}::${keySuffix}`;
+    if (this._peerPendingActions.has(pKey)) return;
+    this._peerPendingActions.add(pKey);
+    const isStartingAction = (path === "/instances" && method === "POST") || path === "/restart";
+    if (isStartingAction) this._peerStartingActions.add(pKey);
+    // 立即重绘一次让按钮/开关显示执行中状态
+    if (this._snapshot) this.render();
+    try {
+      const r = await fetch(API_PREFIX + `/compute/peers/${encodeURIComponent(nodeId)}${path}`, {
+        method,
+        headers: {"Content-Type": "application/json"},
+        body: body != null ? JSON.stringify(body) : undefined,
+      });
+      if (!r.ok) {
+        const text = await r.text();
+        alert(`远端${actionLabel}失败 (HTTP ${r.status}): ` + computeErrorDetail(r.status, text));
+      } else {
+        try {
+          const data = await r.json();
+          if (data && data.snapshot) {
+            this._snapshot = data.snapshot;
+          }
+          if (data && data.remote && Array.isArray(data.remote.skipped) && data.remote.skipped.length) {
+            const stoppedList = Array.isArray(data.remote.stopped) ? data.remote.stopped : [];
+            const skippedMsgs = data.remote.skipped.map(s => s.reason || s.model_id);
+            const parts = [];
+            if (stoppedList.length) parts.push(`已关闭空闲模型：${stoppedList.join("、")}`);
+            parts.push(`以下模型正被占用，已自动跳过：\n` + skippedMsgs.join("\n"));
+            alert(parts.join("\n\n"));
+          }
+          if (data && data.ok === false && data.remote && Array.isArray(data.remote.errors) && data.remote.errors.length) {
+            const msgs = data.remote.errors.map(e => (typeof e === "string" ? e : (e.detail || JSON.stringify(e))));
+            alert(`远端${actionLabel}部分失败：\n` + msgs.join("\n"));
+          }
+        } catch (_e) {}
+      }
+    } catch (e) {
+      alert(`远端${actionLabel}请求失败: ` + e.message);
+    } finally {
+      this._peerPendingActions.delete(pKey);
+      if (isStartingAction) this._peerStartingActions.delete(pKey);
+    }
+    await this._reloadSnapshot();
+  },
+
+  _enablePeerInstance(nodeId, slots, model) {
+    const list = (Array.isArray(slots) ? slots : [slots]).map((s) => {
+      if (typeof s === "string") {
+        const [n, r] = this._parseSlot(s);
+        return {npu_index: n, replica: r};
+      }
+      return {npu_index: s.npu_index, replica: s.replica || 0};
+    });
+    const cards = [...new Set(list.map(s => s.npu_index))];
+    return this._peerComputeAction(
+      nodeId, model, "/instances", "POST",
+      {npu_index: cards, slots: list, model}, "启用",
+    );
+  },
+
+  _disablePeerInstance(nodeId, model, npu_index, replica) {
+    const body = {model};
+    if (Number.isInteger(npu_index) && npu_index >= 0) {
+      body.npu_index = npu_index;
+      if (Number.isInteger(replica) && replica > 0) body.replica = replica;
+    }
+    return this._peerComputeAction(nodeId, model, "/instances", "DELETE", body, "禁用");
+  },
+
+  _restartPeerInstance(nodeId, model) {
+    return this._peerComputeAction(nodeId, model, "/restart", "POST", {model}, "重启");
+  },
+
+  _stopAllPeer(nodeId) {
+    const peer = this._findPeerInSnapshot(nodeId);
+    const label = peer ? `${peer.device_name}@${peer.ip}` : nodeId;
+    if (!confirm(`确定要关闭远端设备 ${label} 上的全部模型吗？\n将卸载所有运行中的模型并关闭远端 worker 进程以释放 NPU 显存。`)) {
+      return;
+    }
+    return this._peerComputeAction(nodeId, "__stop_all__", "/stop-all", "POST", {}, "全部关闭");
+  },
+
+  _refreshPeerModels(nodeId) {
+    return this._peerComputeAction(nodeId, "__refresh__", "/refresh-models", "POST", {}, "刷新模型");
+  },
+
+  _clearPeerErrors(nodeId, modelId) {
+    return this._peerComputeAction(
+      nodeId, modelId || "__clear_err__", "/clear-errors", "POST",
+      {model_id: modelId || null}, "清除错误",
+    );
+  },
+
+  _makeUsageBox() {
+    const box = document.createElement("div");
+    box.className = "cc-usage-box";
+    box.style.display = "none";
+
+    const busyHead = document.createElement("div");
+    busyHead.className = "cc-usage-busy-head";
+    const busyLabel = document.createElement("span");
+    busyLabel.className = "cc-usage-label";
+    busyLabel.textContent = "繁忙度";
+    const busyVal = document.createElement("span");
+    busyVal.className = "cc-usage-busy-val";
+    busyHead.appendChild(busyLabel);
+    busyHead.appendChild(busyVal);
+    box.appendChild(busyHead);
+
+    const barWrap = document.createElement("div");
+    barWrap.className = "cc-usage-bar";
+    const barFill = document.createElement("div");
+    barFill.className = "cc-usage-bar-fill";
+    barWrap.appendChild(barFill);
+    box.appendChild(barWrap);
+
+    const usersHead = document.createElement("div");
+    usersHead.className = "cc-usage-users-head";
+    const usersLabel = document.createElement("span");
+    usersLabel.className = "cc-usage-label";
+    usersLabel.textContent = "正在使用";
+    const usersBadge = document.createElement("span");
+    usersBadge.className = "cc-usage-lock-note";
+    usersBadge.style.display = "none";
+    usersHead.appendChild(usersLabel);
+    usersHead.appendChild(usersBadge);
+    box.appendChild(usersHead);
+
+    const listEl = document.createElement("ul");
+    listEl.className = "cc-usage-list";
+    box.appendChild(listEl);
+
+    box._u = { busyVal, barFill, usersBadge, listEl };
+    return box;
+  },
+
+  _updateUsageBox(h, svc, isRunning, isRemoteCard) {
+    const box = h && h.usageEl;
+    if (!box || !box._u) return;
+    if (!isRunning) {
+      box.style.display = "none";
+      h.lastUsageSig = "";
+      return;
+    }
+    box.style.display = "";
+    const busyPct = Math.max(0, Math.min(100, Number(svc && svc.busy_pct) || 0));
+    const inFlight = Number(svc && svc.in_flight) || 0;
+    const queueDepth = Number(svc && svc.queue_depth) || 0;
+    const consumers = Array.isArray(svc && svc.consumers) ? svc.consumers : [];
+
+    const sig = [
+      busyPct, inFlight, queueDepth, isRemoteCard ? 1 : 0,
+      consumers.map(c =>
+        `${c.node_id}|${c.device_name}|${c.peer_ip}|${c.app_id}|${c.app_title}|${c.inferring ? 1 : 0}|${c.selected ? 1 : 0}|${c.queue_count || 0}`
+      ).join(";"),
+    ].join("#");
+    if (h.lastUsageSig === sig) return;
+    h.lastUsageSig = sig;
+
+    const u = box._u;
+    const level = busyPct >= 75 ? "is-high" : (busyPct >= 35 ? "is-mid" : "is-low");
+    const statusBits = [`${busyPct}%`];
+    if (inFlight > 0) statusBits.push("推理中");
+    else if (busyPct === 0) statusBits.push("空闲");
+    if (queueDepth > 0) statusBits.push(`排队 ${queueDepth}`);
+    u.busyVal.textContent = statusBits.join(" · ");
+    u.busyVal.className = `cc-usage-busy-val ${level}`;
+
+    u.barFill.style.width = `${busyPct}%`;
+    u.barFill.className = `cc-usage-bar-fill ${level}`;
+
+    if (isRemoteCard && consumers.length > 0) {
+      u.usersBadge.textContent = "🔒 正被占用 · 远端不可关闭";
+      u.usersBadge.style.display = "";
+    } else if (consumers.length > 0) {
+      u.usersBadge.textContent = `${consumers.length} 项占用`;
+      u.usersBadge.style.display = "";
+    } else {
+      u.usersBadge.style.display = "none";
+    }
+
+    u.listEl.innerHTML = "";
+    if (!consumers.length) {
+      const li = document.createElement("li");
+      li.className = "cc-usage-empty";
+      li.textContent = "暂无应用占用（空闲）";
+      u.listEl.appendChild(li);
+      return;
+    }
+    for (const c of consumers) {
+      const li = document.createElement("li");
+      li.className = "cc-usage-item";
+
+      const who = document.createElement("span");
+      who.className = "cc-usage-who";
+      const devLabel = c.peer_ip
+        ? `${c.device_name || c.node_id}@${c.peer_ip}`
+        : (c.device_name || c.node_id || "本机");
+      const appLabel = c.app_title || c.app_id || "系统推理";
+      who.textContent = `${devLabel} · ${appLabel}`;
+      who.title = `${devLabel} — ${appLabel}`;
+      li.appendChild(who);
+
+      const tag = document.createElement("span");
+      if (c.inferring) {
+        tag.className = "cc-usage-tag is-inferring";
+        tag.textContent = (c.queue_count || 0) > 0 ? `推理中 +排队${c.queue_count}` : "推理中";
+      } else if ((c.queue_count || 0) > 0) {
+        tag.className = "cc-usage-tag is-queued";
+        tag.textContent = `排队 ${c.queue_count}`;
+      } else {
+        tag.className = "cc-usage-tag is-selected";
+        tag.textContent = "已选定";
+      }
+      li.appendChild(tag);
+      u.listEl.appendChild(li);
     }
   },
 
@@ -3265,6 +4181,9 @@ const ComputeConfigPage = {
     radioFieldsetEl.className = "cc-target-pick";
     body.appendChild(radioFieldsetEl);
 
+    const usageEl = this._makeUsageBox();
+    body.appendChild(usageEl);
+
     // 加载倒计时：永远占位
     const countdownEl = document.createElement("div");
     countdownEl.className = "cc-load-countdown";
@@ -3280,11 +4199,12 @@ const ComputeConfigPage = {
     card._h = {
       titleEl, autostartBadge, pidEl, restartBtn, toggle, toggleInput,
       body, capsEl, missingDirEl, deviceReqEl, radioFieldsetEl,
-      countdownEl, errorEl,
+      usageEl, countdownEl, errorEl,
       // radioSig：上一次 _makeTargetFieldset 的输入签名；
       // 变化时 replaceWith 替换 fieldset，未变则完全不动 —— 保证用户
       // 已选 radio / focus 不会丢。
       lastRadioSig: null,
+      lastUsageSig: "",
     };
 
     // 一次性写入初始状态（state class / text / toggle / countdown …）。
@@ -3550,7 +4470,11 @@ const ComputeConfigPage = {
       h.lastRadioSig = radioSig;
     }
 
+    this._updateUsageBox(h, svc, state === "running", false);
+
     // ---- 倒计时
+    this._updateUsageBox(h, svc, state === "running", true);
+
     if (isLoad) {
       h.countdownEl.textContent = `初始化中… 约 ${this._countdownSec(svc, "loading")}s`;
       h.countdownEl.style.display = "";
@@ -4317,7 +5241,9 @@ const ComputeConfigPage = {
     if (R.run)  remoteParts.push(`${R.run} 运行`);
     if (R.load) remoteParts.push(`${R.load} 加载`);
     if (R.err)  remoteParts.push(`${R.err} 失败`);
+    const peerCount = Array.isArray(snap.peers) ? snap.peers.length : 0;
     const parts = [`${rk182xCount} 张算力卡`];
+    if (peerCount)          parts.push(`${peerCount} 台远端设备`);
     if (localParts.length)  parts.push(`本机 ${localParts.join("/")}`);
     if (remoteParts.length) parts.push(`远端 ${remoteParts.join("/")}`);
     const at = document.getElementById("cc-collected-at");

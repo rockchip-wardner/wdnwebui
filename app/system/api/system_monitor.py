@@ -124,6 +124,70 @@ def _local_pcie_ep_count() -> int:
 _NPU_CACHE_TTL_S = 10.0
 _npu_cache: Optional[dict] = None
 _npu_cache_ts: float = 0.0
+_npu_bg_refresh_running: bool = False
+
+
+async def _bg_refresh_npu() -> None:
+    global _npu_bg_refresh_running
+    try:
+        await _collect_npu()
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        _npu_bg_refresh_running = False
+
+
+def get_cluster_telemetry_nonblocking() -> dict:
+    """Compact SoC memory + cached NPU telemetry for ``GET /api/cluster/state``.
+
+    Never blocks on SMI probing: returns the last cached NPU snapshot
+    immediately and schedules at most one background refresh when stale.
+    """
+    global _npu_bg_refresh_running
+    mem = {}
+    try:
+        vm = psutil.virtual_memory()
+        mem = {
+            "total_mb": round(vm.total / 1024 / 1024, 1),
+            "used_mb": round(vm.used / 1024 / 1024, 1),
+            "percent": round(vm.percent, 1),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    stale = _npu_cache is None or (time.time() - _npu_cache_ts >= _NPU_CACHE_TTL_S)
+    if stale and not _npu_bg_refresh_running:
+        try:
+            loop = asyncio.get_running_loop()
+            _npu_bg_refresh_running = True
+            loop.create_task(_bg_refresh_npu())
+        except RuntimeError:
+            pass
+
+    npu_out: dict = {"available": False, "devices": []}
+    if isinstance(_npu_cache, dict):
+        devs = []
+        for d in (_npu_cache.get("devices") or []):
+            devs.append({
+                "index": d.get("index"),
+                "id": d.get("id"),
+                "bus_id": d.get("bus_id"),
+                "status": d.get("status"),
+                "temp_c": d.get("temp_c"),
+                "power_mw": d.get("power_mw"),
+                "npu_percent": d.get("npu_percent"),
+                "mem_used_mb": d.get("mem_used_mb"),
+                "mem_total_mb": d.get("mem_total_mb"),
+            })
+        npu_out = {
+            "available": bool(_npu_cache.get("available")),
+            "reason": _npu_cache.get("reason") or "",
+            "devices": devs,
+        }
+    return {
+        "memory": mem,
+        "npu": npu_out,
+    }
 
 #: 温度这条路通不通：index → (通吗, 记下时刻)。
 #:
@@ -1109,42 +1173,23 @@ def _collect_workers() -> dict:
 
 
 def _collect_discovery() -> dict:
-    """Snapshot the FastDDS SIMPLE discovery state of the main process's
-    Hub. Source of truth for the 「系统信息 → 在网设备」section.
+    """Snapshot the LAN cluster discovery state (``wdn-cluster``).
 
-    Returns ``{protocol, multicast_group, own_guid, peer_count,
-    peers:[{guid, name, ip, discovered_at}], wdndds_initial_peers}``.
-    ``ip`` is the first UDPv4 unicast locator the peer announced
-    (from FastDDS ParticipantBuiltinTopicData); empty string when
-    the peer didn't advertise one (e.g. SHM-only).
+    Source of truth for the 「系统信息 → 在网设备」section.
     """
     try:
-        from app.core.compute.registry import get_registry
-        reg = get_registry()
-        peers = reg.list_peers()
-        own_guid = reg.own_guid()
+        from app.core.compute.cluster import get_cluster_manager
+        return get_cluster_manager().discovery_snapshot()
     except Exception as e:  # noqa: BLE001
         return {
-            "protocol": "SIMPLE",
-            "multicast_group": "239.255.0.1:7400",
+            "protocol": "wdn-cluster",
+            "multicast_group": "239.255.77.88:18765",
             "own_guid": "",
             "peer_count": 0,
             "peers": [],
-            "reason": f"registry unavailable: {type(e).__name__}: {e}",
+            "reason": f"cluster manager unavailable: {type(e).__name__}: {e}",
+            "wdndds_initial_peers": [],
         }
-    initial_peers = [
-        p.strip() for p in
-        (os.environ.get("WDNDDS_INITIAL_PEERS", "") or "").split(",")
-        if p.strip()
-    ]
-    return {
-        "protocol": "SIMPLE",
-        "multicast_group": "239.255.0.1:7400",
-        "own_guid": own_guid,
-        "peer_count": len(peers),
-        "peers": sorted(peers, key=lambda p: p.get("name") or ""),
-        "wdndds_initial_peers": initial_peers,
-    }
 
 
 @router.get("/system-monitor")

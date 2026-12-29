@@ -1646,22 +1646,22 @@ def run_worker(argv=None) -> int:
     stop_event = _WORKER_STOP_EVENT
 
     device_name = _read_device_name()
-    # v0.8.16: 必须注册 BOTH services。仅注册 unique (v0.8.15) 会让 LAN
-    # peer 的 boot probe 走 standard service 找不到本机 worker,NETWORK 栏
-    # 为空。LOCAL main 用 unique 直连本机 (避免 routing 冲突),adopted main
-    # 走 standard 找 LAN peer — 同时也会路由到本机,但本地 loading 完成后
-    # 状态与 peer 一致,不再翻转。Do NOT 改回 only-unique。
-    #
-    # ``Hub`` is created without a global callback: the RPC surface is
-    # built below by ``serve_local_session``, which owns the request
-    # dispatch. Left here purely so both service names exist on the
-    # participant before anything can route to them.
-    services = [
-        f"wdndds/rpc/{model_id}/worker-{_WORKER_PID}",
-        f"wdndds/rpc/{model_id}",
-    ]
+    # Local IPC uses the per-PID service (``wdndds/rpc/<model_id>/worker-<pid>``).
+    # Cross-board discovery and control now run over ``wdn-cluster`` (UDP + HTTPS),
+    # so when spawned with ``--local-only`` we only register the per-PID service,
+    # avoiding cross-board FastDDS topic collisions and saving one payload pool
+    # (~32-60 MB RSS) per worker. Set ``WDN_LEGACY_DDS_LAN=1`` (or omit
+    # ``--local-only``) to also register the legacy shared topic.
+    legacy_lan = os.environ.get("WDN_LEGACY_DDS_LAN", "").strip() == "1"
+    if args.local_only and not legacy_lan:
+        services = [f"wdndds/rpc/{model_id}/worker-{_WORKER_PID}"]
+    else:
+        services = [
+            f"wdndds/rpc/{model_id}/worker-{_WORKER_PID}",
+            f"wdndds/rpc/{model_id}",
+        ]
     hub = Hub(
-        participant_name=f"compute_worker-{device_name}-{model_id}",
+        participant_name=f"compute_worker-{device_name}-{model_id}-{_WORKER_PID}",
         domain_id=0,
         services=services,
         discovery_servers=[],
@@ -1764,7 +1764,7 @@ def run_worker(argv=None) -> int:
     # ``<service_name>/stop``, so the two still never share a topic.
     from wdndds.dds._rpc import Hub as _SideHub
     side_hub = _SideHub(
-        participant_name=f"compute_worker-side-{device_name}-{model_id}",
+        participant_name=f"compute_worker-side-{device_name}-{model_id}-{_WORKER_PID}",
         domain_id=0,
         discovery_servers=[],
     )
@@ -1814,7 +1814,7 @@ def run_worker(argv=None) -> int:
         from wdndds.dds._rpc import Hub as _RpcHub
         from wdndds.dds import create_topic_writer
         audio_hub = _RpcHub(
-            participant_name=f"compute_worker-audio-{device_name}-{model_id}",
+            participant_name=f"compute_worker-audio-{device_name}-{model_id}-{_WORKER_PID}",
             domain_id=0,
             discovery_servers=[],
         )

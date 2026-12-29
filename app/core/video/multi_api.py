@@ -97,14 +97,39 @@ def parse_models_field(payload: dict) -> Optional[list]:
             raise HTTPException(
                 status_code=400,
                 detail=f"models[].npu_index 必须是整数或 null: {item!r}")
-        key = (mid.strip(), npu)
+        nid = item.get("node_id")
+        if nid is not None:
+            if not isinstance(nid, str):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"models[].node_id 必须是字符串或 null: {item!r}")
+            nid = nid.strip() or None
+        rep = item.get("replica")
+        if rep is not None and (isinstance(rep, bool) or not isinstance(rep, int)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"models[].replica 必须是整数或 null: {item!r}")
+        tid = item.get("target_id")
+        if tid is not None and not isinstance(tid, str):
+            raise HTTPException(
+                status_code=400,
+                detail=f"models[].target_id 必须是字符串或 null: {item!r}")
+        tid = tid.strip() if isinstance(tid, str) and tid.strip() else None
+        key = (nid or "", tid or "", mid.strip(), npu, rep or 0)
         # 同一实例勾两次 = 两条线程挤同一个 worker 进程，句柄不可重入
         if key in seen:
             raise HTTPException(
                 status_code=400,
-                detail=f"models 含重复实例 model_id={mid!r} npu_index={npu!r}")
+                detail=f"models 含重复实例 model_id={mid!r} npu_index={npu!r} node_id={nid!r}")
         seen.add(key)
-        out.append({"model_id": mid.strip(), "npu_index": npu})
+        entry = {"model_id": mid.strip(), "npu_index": npu}
+        if nid:
+            entry["node_id"] = nid
+        if rep is not None:
+            entry["replica"] = rep
+        if tid:
+            entry["target_id"] = tid
+        out.append(entry)
     return out
 
 

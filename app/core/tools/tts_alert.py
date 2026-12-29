@@ -70,7 +70,7 @@ class TtsAlert:
         from app.core.compute.registry import get_registry
         try:
             get_registry().get_session(SoftwareCapability.TEXT_TO_SPEECH,
-                                       include_remote=False)
+                                       include_remote=True)
         except RuntimeError as e:
             raise RuntimeError(str(e)) from e
 

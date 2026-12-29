@@ -909,6 +909,7 @@
       if (!r.ok) return;
       const data = await r.json();
       instances = _localInstances(data);
+      const allClusterInsts = instances.concat(_peerRunningInstances(data));
       // 已安装模型集合（= MODEL_PRESETS keys）。用户 clone 完模型后在
       // 算力页点「刷新模型」，这里跟着更新 → 「未安装」提示消失。
       if (Array.isArray(data.preset_order)) {
@@ -918,7 +919,7 @@
         supportedModels = data.supported_models.slice();
       }
       // 用**探针那份** cfg 复判(srcCfg),别用裁剪后的 —— 两处口径必须一致
-      judged = _capJudgement(state.app, state.envCheck.srcCfg || state.cfg, instances);
+      judged = _capJudgement(state.app, state.envCheck.srcCfg || state.cfg, allClusterInsts);
     } catch (_) { return; }
     // 已经离开 env 步 → 不用再刷（重绘会把用户填好的表单步骤冲掉）。
     const stepDef = (state.cfg.steps || [])[state.currentStep];
@@ -936,6 +937,23 @@
   // 算力会静默失效）。与 finish 步的等待同口径。
   function _localInstances(data) {
     return ((data && data.instances) || []).filter((i) => i._source !== "adopted");
+  }
+
+  // 局域网在线远端板子的 running 实例（wdn-cluster 跨板推理可用）。
+  function _peerRunningInstances(data) {
+    const out = [];
+    for (const peer of ((data && data.peers) || [])) {
+      const list = (peer && (peer.instances || peer.services)) || [];
+      for (const inst of list) {
+        if (inst && inst.status === "running") {
+          out.push(Object.assign({}, inst, {
+            _cluster_peer: true,
+            _peer_device_name: peer.device_name || peer.ip || peer.node_id || "",
+          }));
+        }
+      }
+    }
+    return out;
   }
 
   // capability 缺失判定（逐能力 + 组感知）。
@@ -1001,11 +1019,13 @@
     // 本板**已安装**的模型清单（每项带 capability_types / requires_cards）
     // —— 「这个能力还有谁顶上」的数据源。解析在 _resolveEffectiveCfg。
     let supportedModels = null;
+    let allClusterInsts = [];
     try {
       const r = await fetch("/api/compute", { cache: "no-store" });
       if (r.ok) {
         const data = await r.json();
         instances = _localInstances(data);
+        allClusterInsts = instances.concat(_peerRunningInstances(data));
         // 算力卡位数（能跑 rknn 模型的卡）。1 → 单卡板，2 → 双卡板。
         // 探测失败留 0 —— 0 不等于 1,单卡分支不会被误触发。
         cardCount = (typeof data.card_count === "number") ? data.card_count : 0;
@@ -1018,8 +1038,8 @@
         }
       }
     } catch (_) { /* keep all missing */ }
-    // capability 缺失判定 —— env 步与后台刷新共用同一份口径。
-    const judged = _capJudgement(app, cfg, instances);
+    // capability 缺失判定 —— 纳入本机与局域网在线节点，远端已就绪即可放行。
+    const judged = _capJudgement(app, cfg, allClusterInsts);
     return {
       hwRequired,
       hwMissing: [], // 见上
@@ -2991,6 +3011,9 @@
             for (const inst of instances) {
               if (inst.status !== "running" && inst.status !== "loading") continue;
               for (const c of (inst.capability_types || [])) providedCaps.add(c);
+            }
+            for (const pInst of _peerRunningInstances(data)) {
+              for (const c of (pInst.capability_types || [])) providedCaps.add(c);
             }
             const ownInst = (t) => _pickInst(instances.filter((i) => i.model_id === t.model_id
               && (t.npu_index == null || _instanceCards(i).includes(Number(t.npu_index)))));
